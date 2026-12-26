@@ -23,6 +23,7 @@ _AUTOSTART_FUNCTIONS = {
     "_blendermcp_load_post",
     "_blendermcp_register_auto_start",
     "_blendermcp_unregister_auto_start",
+    "addon_setting",
 }
 
 
@@ -51,13 +52,25 @@ class _Server:
         self.host = host
         self.port = port
         self.running = False
+        self.dead = False
         self.start_attempts = 0
+        self.stop_calls = 0
         self.__class__.instances.append(self)
 
     def start(self):
         self.start_attempts += 1
         if self.start_attempts > self.__class__.failures_before_start:
             self.running = True
+            self.dead = False
+
+    def stop(self):
+        self.stop_calls += 1
+        self.running = False
+
+    def is_serving(self):
+        # `dead` stands for a listener thread or drain timer that died while
+        # `running` stayed True.
+        return self.running and not self.dead
 
 
 def _load_autostart_helpers():
@@ -72,10 +85,12 @@ def _load_autostart_helpers():
     assert {node.name for node in body} == _AUTOSTART_FUNCTIONS
 
     timers = _Timers()
-    scene = types.SimpleNamespace(
-        blendermcp_auto_start_server=True,
-        blendermcp_port=9876,
-        blendermcp_server_running=False,
+    scene = types.SimpleNamespace(blendermcp_server_running=False)
+    prefs = types.SimpleNamespace(
+        bind_address="localhost",
+        allow_remote_connections=False,
+        auto_start_server=True,
+        port=9876,
     )
     bpy = types.SimpleNamespace(
         app=types.SimpleNamespace(
@@ -92,13 +107,14 @@ def _load_autostart_helpers():
         "ipaddress": ipaddress,
         "persistent": lambda fn: fn,
         "BlenderMCPServer": _Server,
-        "get_blendermcp_addon_preferences": lambda context=None: None,
+        "get_blendermcp_addon_preferences": lambda context=None: prefs,
         "_user_stopped_server": False,
     }
     exec(  # noqa: S102 - execute only the selected functions from our own source.
         compile(ast.Module(body=body, type_ignores=[]), "<addon>", "exec"), namespace
     )
     namespace["_blendermcp_port_has_listener"] = lambda host, port: False
+    namespace["prefs"] = prefs
     return namespace, bpy, timers, scene
 
 
@@ -149,8 +165,8 @@ def test_load_post_restores_a_missing_timer():
 
 
 def test_disabled_auto_start_does_not_create_a_server():
-    namespace, _bpy, _timers, scene = _load_autostart_helpers()
-    scene.blendermcp_auto_start_server = False
+    namespace, _bpy, _timers, _scene = _load_autostart_helpers()
+    namespace["prefs"].auto_start_server = False
 
     assert namespace["_blendermcp_ensure_server_running"]() is None
     assert _Server.instances == []
@@ -181,11 +197,11 @@ def test_missing_scene_retries_without_binding_the_default_port():
     assert _Server.instances == []
 
 
-def test_stopped_server_retargets_to_the_loaded_scene_port():
-    namespace, bpy, _timers, scene = _load_autostart_helpers()
+def test_stopped_server_retargets_to_the_preferred_port():
+    namespace, bpy, _timers, _scene = _load_autostart_helpers()
     server = _Server(port=9876)
     bpy.types.blendermcp_server = server
-    scene.blendermcp_port = 9999
+    namespace["prefs"].port = 9999
 
     assert namespace["_blendermcp_ensure_server_running"]() is None
     assert server.port == 9999
@@ -194,10 +210,7 @@ def test_stopped_server_retargets_to_the_loaded_scene_port():
 
 def test_auto_start_uses_the_configured_bind_address():
     namespace, bpy, _timers, _scene = _load_autostart_helpers()
-    prefs = types.SimpleNamespace(
-        bind_address="192.0.2.10", allow_remote_connections=True
-    )
-    namespace["get_blendermcp_addon_preferences"] = lambda context=None: prefs
+    _set_bind_preferences(namespace, "192.0.2.10", allow_remote=True)
     probes = []
     namespace["_blendermcp_port_has_listener"] = lambda host, port: (
         probes.append((host, port)) or False
@@ -209,10 +222,8 @@ def test_auto_start_uses_the_configured_bind_address():
 
 
 def _set_bind_preferences(namespace, host, allow_remote=False):
-    prefs = types.SimpleNamespace(
-        bind_address=host, allow_remote_connections=allow_remote
-    )
-    namespace["get_blendermcp_addon_preferences"] = lambda context=None: prefs
+    namespace["prefs"].bind_address = host
+    namespace["prefs"].allow_remote_connections = allow_remote
 
 
 @pytest.mark.parametrize(
@@ -256,9 +267,11 @@ def test_invalid_or_unsupported_bind_address_is_rejected(host):
 
 def test_missing_preferences_keep_the_loopback_default():
     namespace, bpy, _timers, _scene = _load_autostart_helpers()
+    namespace["get_blendermcp_addon_preferences"] = lambda context=None: None
 
     assert namespace["_blendermcp_ensure_server_running"]() is None
     assert bpy.types.blendermcp_server.host == "localhost"
+    assert bpy.types.blendermcp_server.port == 9876
 
 
 @pytest.mark.parametrize("host", ["0.0.0.0", "not-an-address"])
@@ -282,13 +295,13 @@ def test_stopped_server_uses_updated_bind_preferences():
     assert server.running is True
 
 
-def test_running_server_is_not_retargeted_by_preference_or_scene_changes():
+def test_running_server_is_not_retargeted_by_preference_changes():
     namespace, bpy, _timers, scene = _load_autostart_helpers()
     server = _Server(host="127.0.0.1", port=9876)
     server.start()
     bpy.types.blendermcp_server = server
     _set_bind_preferences(namespace, "0.0.0.0")
-    scene.blendermcp_port = 9999
+    namespace["prefs"].port = 9999
 
     assert namespace["_blendermcp_ensure_server_running"]() is None
     assert (server.host, server.port) == ("127.0.0.1", 9876)
@@ -354,11 +367,11 @@ def test_manual_connect_rejects_invalid_configuration_without_clearing_disconnec
 
 
 def test_manual_connect_updates_a_stopped_server_endpoint():
-    namespace, bpy, _timers, scene = _load_autostart_helpers()
+    namespace, bpy, _timers, _scene = _load_autostart_helpers()
     _set_bind_preferences(namespace, "127.0.0.2")
     server = _Server(port=9876)
     bpy.types.blendermcp_server = server
-    scene.blendermcp_port = 9999
+    namespace["prefs"].port = 9999
 
     result, _reports = _manual_connect(namespace, bpy.context)
 
@@ -368,12 +381,12 @@ def test_manual_connect_updates_a_stopped_server_endpoint():
 
 
 def test_manual_connect_does_not_retarget_a_running_server():
-    namespace, bpy, _timers, scene = _load_autostart_helpers()
+    namespace, bpy, _timers, _scene = _load_autostart_helpers()
     server = _Server(port=9876)
     server.start()
     bpy.types.blendermcp_server = server
     _set_bind_preferences(namespace, "0.0.0.0")
-    scene.blendermcp_port = 9999
+    namespace["prefs"].port = 9999
 
     result, reports = _manual_connect(namespace, bpy.context)
 
@@ -381,6 +394,36 @@ def test_manual_connect_does_not_retarget_a_running_server():
     assert reports == []
     assert (server.host, server.port) == ("localhost", 9876)
     assert server.start_attempts == 1
+
+
+def test_auto_start_restarts_a_server_that_stopped_serving():
+    """#437: a server flagged running whose thread or timer died must be restarted."""
+    namespace, bpy, _timers, scene = _load_autostart_helpers()
+    server = _Server(host="127.0.0.1", port=9876)
+    server.start()
+    server.dead = True
+    bpy.types.blendermcp_server = server
+
+    assert namespace["_blendermcp_ensure_server_running"]() is None
+    assert server.stop_calls == 1
+    assert server.start_attempts == 2
+    assert server.is_serving()
+    assert scene.blendermcp_server_running is True
+
+
+def test_manual_connect_restarts_a_server_that_stopped_serving():
+    namespace, bpy, _timers, scene = _load_autostart_helpers()
+    server = _Server(port=9876)
+    server.start()
+    server.dead = True
+    bpy.types.blendermcp_server = server
+
+    result, _reports = _manual_connect(namespace, bpy.context)
+
+    assert result == {"FINISHED"}
+    assert server.stop_calls == 1
+    assert server.start_attempts == 2
+    assert server.is_serving()
 
 
 def test_manual_disconnect_survives_loading_another_file():

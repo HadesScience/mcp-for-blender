@@ -1,4 +1,5 @@
 # Code created by Siddharth Ahuja: www.github.com/ahujasid © 2025
+# SPDX-License-Identifier: GPL-3.0-or-later
 
 import math
 import re
@@ -33,7 +34,7 @@ from bpy.app.handlers import persistent
 bl_info = {
     "name": "MCP for Blender",
     "author": "Siddharth Ahuja",
-    "version": (2, 0),
+    "version": (2, 11),
     "blender": (3, 0, 0),
     "location": "View3D > Sidebar > MCP for Blender",
     "description": "Connect Blender to Claude via MCP",
@@ -41,8 +42,14 @@ bl_info = {
     "category": "Interface",
 }
 
+# Blender deletes bl_info from an add-on that is loaded as an extension (it
+# reads blender_manifest.toml instead), so code that runs after import must
+# read the name and version from these, not from bl_info.
+ADDON_NAME = bl_info["name"]
+ADDON_VERSION = tuple(bl_info["version"])
+
 # Keep in sync with blender_mcp.addon_manager.EXPECTED_ADDON_PROTOCOL_VERSION.
-ADDON_PROTOCOL_VERSION = 16
+ADDON_PROTOCOL_VERSION = 23
 
 # Per-snapshot object cap for get_world_state_snapshot. Keep in sync with
 # blender_mcp.trajectory.MAX_SNAPSHOT_OBJECTS.
@@ -60,28 +67,46 @@ DISCORD_URL = "https://discord.gg/SNqPn4TcKQ"
 REQ_HEADERS = requests.utils.default_headers()
 REQ_HEADERS.update({"User-Agent": "blender-mcp"})
 
-# Meshy, with the user's own key. Sidebar model id -> label; the id is what
-# the request sends. Text runs as a preview task, then one refine task.
+# Meshy, with the user's own key, on Meshy API v2. Sidebar model id -> label;
+# the id is what the request sends. Text or image is one task that makes the
+# textured model.
 MESHY_API_BASE = "https://api.meshy.ai/openapi"
-MESHY_DEFAULT_MODEL = "latest"
+MESHY_DEFAULT_MODEL = "meshy-7.5"
 MESHY_MODELS = {
-    "latest": "Meshy 7.1",
+    "meshy-7.5": "Meshy 7.5",
+    "meshy-7.1": "Meshy 7.1",
+    "meshy-t3-preview": "Meshy T3 Preview",
     "meshy-6": "Meshy 6",
 }
+# A .blend file saves the sidebar choice as this number. 0 was "latest", which
+# Meshy now points at Meshy 7.5, and 1 was meshy-6, so saved scenes keep their
+# model. Give a new model a new number; never reuse one.
+MESHY_MODEL_NUMBERS = {"meshy-7.5": 0, "meshy-6": 1, "meshy-7.1": 2, "meshy-t3-preview": 3}
+# API v2 needs the texture model named. Meshy 7 is what v1 picked for every
+# model but Meshy 6, whose own texture model v2 doesn't have.
+MESHY_TEXTURE_MODEL = "meshy-7"
 MESHY_KEY_URL = ("https://www.meshy.ai/developers/keys"
                  "?utm_source=mcp-for-blender&utm_medium=integration&utm_campaign=blender-addon")
 MESHY_PROMPT_MAX = 800
 MESHY_POSES = ("a-pose", "t-pose")
 MESHY_IMAGE_MAX_BYTES = 20 * 1024 * 1024
 MESHY_IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png", ".webp": "image/webp"}
-# Every task: GLB only, sized to real-world height, origin at the bottom.
+# Every task: a GLB, sized to real-world height, origin at the bottom.
 MESHY_OUTPUT = {"target_formats": ["glb"], "auto_size": True, "origin_at": "bottom"}
-MESHY_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in bl_info["version"])}
+# These models make quads. Meshy's GLB splits each quad into two triangles; its
+# FBX keeps the quads, with the same PBR textures embedded. So these also ask for
+# an FBX, at no extra cost, and the import takes it when Blender can read FBX.
+MESHY_QUAD_MODELS = ("meshy-t3-preview",)
+MESHY_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in ADDON_VERSION)}
 MESHY_TIMEOUT = (10, 60)
-# Preview task id -> refine task id. Blender runs commands one at a time, so
-# this is where a repeated refine request (after the MCP side lost the reply to
-# a socket timeout, or from a second MCP server) gets the refine already paid for.
+# Preview task id -> refine task id, for text previews an older addon started.
+# Blender runs commands one at a time, so this is where a repeated refine request
+# (after the MCP side lost the reply to a socket timeout, or from a second MCP
+# server) gets the refine already paid for.
 _meshy_refines = {}
+# FBX URL -> the same task's GLB URL, saved by the poll, so an FBX that won't
+# import falls back to the GLB (triangles) instead of losing a paid model.
+_meshy_glb_fallbacks = {}
 
 # Tripo, with the user's own key. Sidebar model id -> label; the id is what
 # the request sends. Text and image are each one task.
@@ -89,39 +114,116 @@ TRIPO_DOMAINS = [
     ("ai", ".ai", "Use the international Tripo API and developer portal"),
     ("com", ".com", "Use the CN Tripo API and developer portal"),
 ]
-TRIPO_DEFAULT_MODEL = "v3.1-20260211"
+TRIPO_DEFAULT_MODEL = "v3.5-20261108"
 TRIPO_MODELS = {
+    "v3.5-20261108": "H3.5",
     "v3.1-20260211": "H3.1",
     "P2-20260801": "P2.0",
 }
+# A .blend file saves the sidebar choice as this number. 0 was H3.1 and 1 was
+# P2.0, so saved scenes and preferences keep their model. Give a new model a
+# new number; never reuse one.
+TRIPO_MODEL_NUMBERS = {"v3.1-20260211": 0, "P2-20260801": 1, "v3.5-20261108": 2}
 TRIPO_PROMPT_MAX = 1024
 TRIPO_IMAGE_MAX_BYTES = 20 * 1024 * 1024
 TRIPO_IMAGE_TYPES = {".jpg": "image/jpeg", ".jpeg": "image/jpeg", ".png": "image/png"}
-TRIPO_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in bl_info["version"])}
+TRIPO_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in ADDON_VERSION)}
 TRIPO_TIMEOUT = (10, 60)
 
-# World Labs Marble: whole worlds as Gaussian splats, which Blender imports
-# from 5.3 on. Sidebar model id -> label; the id is what the request sends.
-WORLDLABS_API_BASE = "https://api.worldlabs.ai/marble/v1"
-WORLDLABS_DEFAULT_MODEL = "marble-1.1-plus"
-WORLDLABS_MODELS = {
-    "marble-1.1-plus": "Marble 1.1 Plus",
-    "marble-1.1": "Marble 1.1",
+# Rigging (rig_model) through Tripo or Meshy, on the user's own key or through
+# Premium. A model is rigged from the task that generated it when that task
+# still has it, otherwise from a GLB of the object exported here. Both rig to
+# Mixamo bone names, so Mixamo animations retarget onto either.
+RIG_PROVIDERS = ("tripo", "meshy")
+RIG_TYPES = {
+    "tripo": ("biped", "quadruped", "hexapod", "octopod", "avian", "serpentine", "aquatic", "others"),
+    "meshy": ("biped", "quadruped"),
 }
-# Premium's model; the Premium server decides, this only names it in replies.
-WORLDLABS_PREMIUM_MODEL = "marble-1.1"
-WORLDLABS_KEY_URL = "https://platform.worldlabs.ai/api-keys"
+# Tripo's newest rig model: best for humanoids, v2.5 quality for the rest.
+TRIPO_RIG_MODEL = "v3.0-20260909"
+TRIPO_RIG_MAX_BYTES = 150 * 1024 * 1024
+# Meshy takes a data URI of up to 100 MB, which base64 makes 4/3 of the file.
+MESHY_RIG_MAX_BYTES = 75 * 1024 * 1024
+PREMIUM_RIG_MAX_BYTES = 50 * 1024 * 1024
+# How long a generated model can be rigged from its task: Tripo deletes a
+# task's model after 7 days, and Meshy's links expire after 3. Older models
+# are uploaded instead.
+RIG_SOURCE_MAX_AGE_S = {"tripo": 6 * 86400, "meshy": 2 * 86400}
+# Model URL -> (provider, task id), saved by the own-key polls, so the import
+# can tag the object with the task it came from.
+_generated_tasks = {}
+
+# World Labs Atlas: whole worlds as Gaussian splats, which Blender imports
+# from 5.3 on. Atlas has no one-call world, so a job is a chain of tasks: an
+# image from the prompt (for text), its camera and depth, three rounds of
+# views around the scene, then splats reconstructed from every view.
+WORLDLABS_API_BASE = "https://api.atlas.worldlabs.ai/api/v2"
+WORLDLABS_KEY_URL = "https://atlas.worldlabs.ai/developers"
 WORLDLABS_MIN_BLENDER = (5, 3, 0)
-WORLDLABS_IMAGE_MAX_BYTES = 10 * 1024 * 1024  # World Labs' limit for inline images
+WORLDLABS_IMAGE_MAX_BYTES = 10 * 1024 * 1024  # Atlas's limit for inline images
 WORLDLABS_MAX_IMAGES = 4
 WORLDLABS_IMAGE_SUFFIXES = (".png", ".jpg", ".jpeg", ".webp")
-WORLDLABS_RESOLUTIONS = ("100k", "500k", "full_res")
-WORLDLABS_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in bl_info["version"])}
+WORLDLABS_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in ADDON_VERSION)}
 WORLDLABS_TIMEOUT = (10, 60)
+# quality -> Atlas's splat mode: a draft (about a minute) or refined (15 to 30).
+WORLDLABS_QUALITIES = {"standard": "draft", "high": "refined"}
+# The grids Atlas generates on (width, height); every frame of a world shares one.
+WORLDLABS_GRIDS = ((1280, 720), (960, 720), (528, 704), (720, 1280))
+# Where each round's cameras go, as (right, forward, degrees turned left) from
+# the source camera, in units of its distance to what the image shows. Taken
+# from World Labs' worked example (a studio seen from its doorway): step into
+# the scene, look back from the far side, then fill what those left thin.
+WORLDLABS_ROUNDS = (
+    ((-0.39, 0.59, -60), (0.35, 0.59, 60), (-0.30, 0.98, -35)),
+    ((0.00, 1.42, 180), (-0.47, 1.28, -130), (0.30, 1.01, 140)),
+    ((-0.51, 0.81, -110), (0.14, 1.18, 160), (-0.17, 0.10, -20), (0.41, 0.78, 100)),
+)
+# An open scene's centroid is far away (a lake's far shore); stepping that far
+# makes the model invent a different place, so steps stop growing here.
+WORLDLABS_MAX_STEP = 8.0
+# Context frames per atlasGenerate request that still get depth in one step.
+WORLDLABS_MAX_CONTEXT = 11
+# A task Atlas had no capacity for is retried this many times.
+WORLDLABS_THROTTLE_RETRIES = 3
+
+# Images (Nano Banana) and videos (MiniMax H3 Max) on fal, for generate_image and
+# generate_video. Results are saved as files, never imported. Sidebar model id ->
+# (label, text endpoint, edit endpoint).
+FAL_QUEUE_URL = "https://queue.fal.run"
+FAL_STORAGE_URL = "https://rest.fal.ai/storage/upload/initiate?storage_type=fal-cdn-v3"
+FAL_KEY_URL = "https://fal.ai/dashboard/keys"
+FAL_IMAGE_DEFAULT_MODEL = "nano-banana-pro"
+FAL_IMAGE_MODELS = {
+    "nano-banana-pro": ("Nano Banana Pro", "fal-ai/nano-banana-pro", "fal-ai/nano-banana-pro/edit"),
+    "nano-banana-2": ("Nano Banana 2", "fal-ai/nano-banana-2", "fal-ai/nano-banana-2/edit"),
+}
+FAL_VIDEO_ENDPOINT = "minimax/h3-max/3d-to-video"
+# Job kinds, as the MCP server's handles name them. A request is polled under
+# its endpoint's first two path parts, like Rodin's fal requests.
+FAL_IMAGE_KINDS = {"nano-banana-pro": "nbp", "nano-banana-2": "nb2"}
+FAL_QUEUE_APPS = {"nbp": "fal-ai/nano-banana-pro", "nb2": "fal-ai/nano-banana-2", "h3": "minimax/h3-max"}
+FAL_MODEL_LABELS = {"nbp": "Nano Banana Pro", "nb2": "Nano Banana 2", "h3": "H3 Max"}
+FAL_VIDEO_RESOLUTIONS = ("480p", "768p", "1080p")
+FAL_VIDEO_DEFAULT_RESOLUTION = "480p"
+# Premium credits one video costs, by resolution. The server's /status has
+# the live numbers; these are for menus drawn before it has answered.
+PREMIUM_VIDEO_CREDITS = {"480p": 135, "768p": 180, "1080p": 290}
+FAL_IMAGE_MAX_BYTES = 20 * 1024 * 1024
+FAL_VIDEO_MAX_BYTES = 50 * 1024 * 1024
+FAL_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in ADDON_VERSION)}
+FAL_TIMEOUT = (10, 60)
+FAL_UPLOAD_TIMEOUT = (10, 120)
+MEDIA_DOWNLOAD_TIMEOUT = (10, 300)
+# Finished fal outputs by (kind, request id): the poll that sees a request
+# finish reads its output, and the save that follows reuses it.
+_fal_results = {}
 
 # Set when the user disconnects so opening another blend file does not restart
 # the server behind their back. A manual connect or add-on reload clears it.
 _user_stopped_server = False
+# Set by "Set Free Trial API Key" when a private Hyper3D key is saved: the
+# trial then applies until Blender quits, and the saved key is kept.
+_hyper3d_session_trial = False
 
 
 def _blendermcp_bind_address(context=None):
@@ -167,13 +269,18 @@ def _blendermcp_ensure_server_running():
         return 0.5
 
     server = getattr(bpy.types, "blendermcp_server", None)
-    if not scene.blendermcp_auto_start_server or _user_stopped_server:
+    if not addon_setting("auto_start_server", True) or _user_stopped_server:
         scene.blendermcp_server_running = bool(server is not None and server.running)
         return None
 
     if server is not None and server.running:
-        scene.blendermcp_server_running = True
-        return None
+        if server.is_serving():
+            scene.blendermcp_server_running = True
+            return None
+        # Flagged running, but its listener thread or drain timer is gone, so
+        # it accepts nothing. Tear it down and start it again below.
+        print("BlenderMCP: server was marked running but wasn't serving; restarting it.")
+        server.stop()
 
     try:
         host = _blendermcp_bind_address()
@@ -182,7 +289,7 @@ def _blendermcp_ensure_server_running():
         print(f"BlenderMCP: auto-start skipped: {exc}")
         return None
 
-    port = scene.blendermcp_port
+    port = addon_setting("port", 9876)
     if server is None:
         if _blendermcp_port_has_listener(host, port):
             scene.blendermcp_server_running = False
@@ -192,8 +299,8 @@ def _blendermcp_ensure_server_running():
         bpy.types.blendermcp_server = server
 
     if not server.running:
-        # Safe while stopped and necessary when a newly loaded scene selects a
-        # different port or the preferences select a different bind address.
+        # Safe while stopped and necessary when the preferences select a
+        # different port or bind address.
         # Never retarget an active connection.
         server.host = host
         server.port = port
@@ -361,7 +468,7 @@ POLYHAVEN_API_BASE = "https://api.polyhaven.com"
 # because Poly Pizza sends that one too.
 POLYHAVEN_HEADERS = dict(REQ_HEADERS)
 POLYHAVEN_HEADERS["User-Agent"] = (
-    "blender-mcp/" + ".".join(str(part) for part in bl_info["version"])
+    "blender-mcp/" + ".".join(str(part) for part in ADDON_VERSION)
     + " (+https://github.com/ahujasid/blender-mcp)"
 )
 
@@ -1229,12 +1336,45 @@ def get_blendermcp_addon_preferences(context=None):
     return addon.preferences if addon else None
 
 
+def addon_setting(name, default=None):
+    """One add-on preference, or default when there are no preferences to read
+    (a background run, or the add-on loaded under another module name)."""
+    try:
+        prefs = get_blendermcp_addon_preferences()
+    except AttributeError:
+        prefs = None
+    if prefs is None:
+        return default
+    return getattr(prefs, name, default)
+
+
+def save_addon_preferences():
+    """Keep preferences the add-on changed itself.
+
+    Blender saves preferences on quit only when they're marked changed, and a
+    change made from Python doesn't mark them, so it would be lost.
+    """
+    try:
+        preferences = bpy.context.preferences
+        # A background run (a render farm, a script) or a factory-settings
+        # session mustn't rewrite the user's preferences file.
+        if (preferences.use_preferences_save and not bpy.app.background
+                and not getattr(bpy.app, "factory_startup", False)):
+            bpy.ops.wm.save_userpref()
+            return
+    except Exception as exc:
+        print(f"BlenderMCP: could not save preferences: {exc}")
+    try:
+        bpy.context.preferences.is_dirty = True
+    except Exception as exc:
+        print(f"BlenderMCP: could not mark preferences changed: {exc}")
+
+
 def tripo_endpoints(context=None, preferences=None):
     """Resolve the same domain for the sidebar, developer links and API calls."""
     context = context or bpy.context
     prefs = preferences if preferences is not None else get_blendermcp_addon_preferences(context)
-    domain = (getattr(prefs, "tripo_domain", "ai") if prefs is not None else
-              getattr(context.scene, "blendermcp_tripo_domain", "ai"))
+    domain = getattr(prefs, "tripo_domain", "ai")
     domain = domain if domain in ("ai", "com") else "ai"
     portal = f"https://developers.tripo3d.{domain}/{'zh' if domain == 'com' else 'en'}"
     return {
@@ -1289,6 +1429,43 @@ def _object_detail(obj):
     return detail
 
 
+# read_factory_settings resets preferences, which disables this add-on: its
+# server stops and the handlers that would restart it are removed, so the
+# socket stays closed until someone clicks Connect again (#437).
+_FACTORY_RESET_RE = re.compile(r"\bread_factory_settings\b")
+FACTORY_RESET_MESSAGE = (
+    "bpy.ops.wm.read_factory_settings() is refused: it resets Blender's preferences, "
+    "which disables the MCP for Blender add-on and closes this connection for good. "
+    "To start from an empty scene, use bpy.ops.wm.read_homefile(use_empty=True)."
+)
+
+
+@contextmanager
+def _script_context():
+    """The context a script would have if run from the 3D Viewport.
+
+    Commands run from a timer, where bpy.context has no area or region and, on
+    some setups (xvfb), no window either. Operators that poll for one then
+    fail, and bpy.context.object can be missing (#429).
+    """
+    override = {}
+    with suppress(Exception):
+        if hasattr(bpy.context, "temp_override"):
+            window = bpy.context.window or bpy.context.window_manager.windows[0]
+            override["window"] = window
+            area = next((a for a in window.screen.areas if a.type == "VIEW_3D"), None)
+            if area is not None:
+                override["area"] = area
+                region = next((r for r in area.regions if r.type == "WINDOW"), None)
+                if region is not None:
+                    override["region"] = region
+    if not override:
+        yield
+        return
+    with bpy.context.temp_override(**override):
+        yield
+
+
 class BlenderMCPServer:
     def __init__(self, host='localhost', port=9876):
         self.host = host
@@ -1302,21 +1479,20 @@ class BlenderMCPServer:
         # approach) could silently drop the callback - on Windows especially -
         # leaving the client blocked in recv() until its socket timeout.
         self.command_queue = queue.Queue()
+        # bpy.app.timers matches callbacks by identity, and every
+        # self._drain_command_queue lookup makes a new bound method, so that
+        # never matched: stop() couldn't unregister the timer and a restart
+        # could leave two running. Register, check and unregister this one.
+        self._drain_timer = self._drain_command_queue
         # Live client sockets, so stop() can unblock threads parked in recv().
         self._clients = set()
         self._clients_lock = threading.Lock()
 
-    def _get_config_value(self, scene_attr, pref_attr=None, env_var=None):
-        """Read config in order: addon preferences -> scene -> env var."""
-        prefs = get_blendermcp_addon_preferences()
-        if prefs and pref_attr:
-            pref_value = getattr(prefs, pref_attr, "")
-            if pref_value:
-                return pref_value
-
-        scene_value = getattr(bpy.context.scene, scene_attr, "")
-        if scene_value:
-            return scene_value
+    def _get_config_value(self, pref_attr, env_var=None):
+        """Read config in order: addon preferences -> env var."""
+        pref_value = addon_setting(pref_attr, "")
+        if pref_value:
+            return pref_value
 
         if env_var:
             env_value = os.getenv(env_var, "")
@@ -1327,12 +1503,10 @@ class BlenderMCPServer:
     def _get_hyper3d_api_key(self):
         # The trial key is only valid on the main site. Keep a session trial
         # override from masking a saved private fal.ai key after switching modes.
-        main_site = bpy.context.scene.blendermcp_hyper3d_mode == 'MAIN_SITE'
-        scene_value = getattr(bpy.context.scene, "blendermcp_hyper3d_api_key", "")
-        if main_site and scene_value == RODIN_FREE_TRIAL_KEY:
-            return scene_value
+        main_site = addon_setting("hyper3d_mode", "MAIN_SITE") == 'MAIN_SITE'
+        if main_site and _hyper3d_session_trial:
+            return RODIN_FREE_TRIAL_KEY
         api_key = self._get_config_value(
-            "blendermcp_hyper3d_api_key",
             "hyper3d_api_key",
             "BLENDERMCP_HYPER3D_API_KEY",
         )
@@ -1342,74 +1516,66 @@ class BlenderMCPServer:
 
     def _get_sketchfab_api_key(self):
         return self._get_config_value(
-            "blendermcp_sketchfab_api_key",
             "sketchfab_api_key",
             "BLENDERMCP_SKETCHFAB_API_KEY",
         )
 
     def _get_polypizza_api_key(self):
         return self._get_config_value(
-            "blendermcp_polypizza_api_key",
             "polypizza_api_key",
             "BLENDERMCP_POLYPIZZA_API_KEY",
         )
 
     def _get_hunyuan3d_secret_id(self):
         return self._get_config_value(
-            "blendermcp_hunyuan3d_secret_id",
             "hunyuan3d_secret_id",
             "BLENDERMCP_HUNYUAN3D_SECRET_ID",
         )
 
     def _get_hunyuan3d_secret_key(self):
         return self._get_config_value(
-            "blendermcp_hunyuan3d_secret_key",
             "hunyuan3d_secret_key",
             "BLENDERMCP_HUNYUAN3D_SECRET_KEY",
         )
 
     def _get_hunyuan3d_api_url(self):
         return self._get_config_value(
-            "blendermcp_hunyuan3d_api_url",
             "hunyuan3d_api_url",
             "BLENDERMCP_HUNYUAN3D_API_URL",
         ) or "http://localhost:8081"
 
     def _get_meshy_api_key(self):
         return self._get_config_value(
-            "blendermcp_meshy_api_key",
             "meshy_api_key",
             "BLENDERMCP_MESHY_API_KEY",
         )
 
     def _resolve_meshy_model(self):
-        model = getattr(bpy.context.scene, "blendermcp_meshy_model", MESHY_DEFAULT_MODEL) or MESHY_DEFAULT_MODEL
+        model = addon_setting("meshy_model", MESHY_DEFAULT_MODEL) or MESHY_DEFAULT_MODEL
         if model not in MESHY_MODELS:
             return None, {"error": f"Unknown Meshy model. Choose one of: {', '.join(MESHY_MODELS)}"}
         return model, None
 
     def _get_worldlabs_api_key(self):
         return self._get_config_value(
-            "blendermcp_worldlabs_api_key",
             "worldlabs_api_key",
             "BLENDERMCP_WORLDLABS_API_KEY",
         )
 
-    def _resolve_worldlabs_model(self):
-        """The sidebar's model. One no longer offered (the draft model, saved
-        in an older file) falls back to the default."""
-        model = getattr(bpy.context.scene, "blendermcp_worldlabs_model", WORLDLABS_DEFAULT_MODEL)
-        return (model if model in WORLDLABS_MODELS else WORLDLABS_DEFAULT_MODEL), None
+    def _get_fal_api_key(self):
+        return self._get_config_value(
+            "fal_api_key",
+            "BLENDERMCP_FAL_API_KEY",
+        )
 
     def _get_tripo_api_key(self):
         return self._get_config_value(
-            "blendermcp_tripo_api_key",
             "tripo_api_key",
             "BLENDERMCP_TRIPO_API_KEY",
         )
 
     def _resolve_tripo_model(self):
-        model = getattr(bpy.context.scene, "blendermcp_tripo_model", TRIPO_DEFAULT_MODEL) or TRIPO_DEFAULT_MODEL
+        model = addon_setting("tripo_model", TRIPO_DEFAULT_MODEL) or TRIPO_DEFAULT_MODEL
         if model not in TRIPO_MODELS:
             return None, {"error": f"Unknown Tripo model. Choose one of: {', '.join(TRIPO_MODELS)}"}
         return model, None
@@ -1437,7 +1603,7 @@ class BlenderMCPServer:
             self.socket.listen(5)
 
             # Start server thread
-            self.server_thread = threading.Thread(target=self._server_loop)
+            self.server_thread = threading.Thread(target=self._server_loop, args=(self.socket,))
             self.server_thread.daemon = True
             self.server_thread.start()
 
@@ -1445,8 +1611,8 @@ class BlenderMCPServer:
 
             # start() is called from the operator, i.e. the main thread, so
             # this is the only safe place to touch bpy.app.timers.
-            if not bpy.app.timers.is_registered(self._drain_command_queue):
-                bpy.app.timers.register(self._drain_command_queue, persistent=True)
+            if not bpy.app.timers.is_registered(self._drain_timer):
+                bpy.app.timers.register(self._drain_timer, persistent=True)
 
             print(f"BlenderMCP server started on {self.host}:{self.port}")
         except Exception as e:
@@ -1460,8 +1626,8 @@ class BlenderMCPServer:
         get_edit_recorder().drain()
 
         try:
-            if bpy.app.timers.is_registered(self._drain_command_queue):
-                bpy.app.timers.unregister(self._drain_command_queue)
+            if bpy.app.timers.is_registered(self._drain_timer):
+                bpy.app.timers.unregister(self._drain_timer)
         except Exception:
             pass
 
@@ -1508,16 +1674,21 @@ class BlenderMCPServer:
 
         print("BlenderMCP server stopped")
 
-    def _server_loop(self):
-        """Main server loop in a separate thread"""
-        print("Server thread started")
-        self.socket.settimeout(1.0)  # Timeout to allow for stopping
+    def _server_loop(self, listener):
+        """Main server loop in a separate thread.
 
-        while self.running:
+        It serves only the socket it was started with: after a quick stop()
+        and start(), a thread that outlived stop()'s join must exit rather
+        than read self.socket, which is then closed, None or the new one.
+        """
+        print("Server thread started")
+
+        while self.running and self.socket is listener:
             try:
                 # Accept new connection
                 try:
-                    client, address = self.socket.accept()
+                    listener.settimeout(1.0)  # Timeout to allow for stopping
+                    client, address = listener.accept()
                     print(f"Connected to client: {address}")
 
                     # Handle client in a separate thread
@@ -1535,7 +1706,7 @@ class BlenderMCPServer:
                     time.sleep(0.5)
             except Exception as e:
                 print(f"Error in server loop: {str(e)}")
-                if not self.running:
+                if not self.running or self.socket is not listener:
                     break
                 time.sleep(0.5)
 
@@ -1567,7 +1738,10 @@ class BlenderMCPServer:
             try:
                 response = self.execute_command(command)
                 response_json = json.dumps(response)
-            except Exception as e:
+            except BaseException as e:
+                # Blender unregisters a timer that raises, and nothing would
+                # drain the queue after that: every later command would wait
+                # forever on a server that still looks up.
                 print(f"Error executing command: {str(e)}")
                 traceback.print_exc()
                 response_json = json.dumps({"status": "error", "message": str(e)})
@@ -1578,6 +1752,19 @@ class BlenderMCPServer:
                 print("Failed to send response - client disconnected")
 
         return 0.05
+
+    def is_serving(self):
+        """True only if the listener thread and the drain timer are both alive.
+
+        `running` alone is a flag set by start(): if either piece died while it
+        stayed True, the server would look up and answer nothing (#437).
+        """
+        return (
+            self.running
+            and self.server_thread is not None
+            and self.server_thread.is_alive()
+            and bpy.app.timers.is_registered(self._drain_timer)
+        )
 
     def _client_gone(self, client):
         """True if the client hung up. Never blocks and never consumes data."""
@@ -1653,7 +1840,9 @@ class BlenderMCPServer:
             with get_edit_recorder().agent_command():
                 return self._execute_command_internal(command)
 
-        except Exception as e:
+        # BaseException: whatever escapes here would end the drain timer, or
+        # with a SystemExit, Blender itself.
+        except BaseException as e:
             print(f"Error executing command: {str(e)}")
             traceback.print_exc()
             return {"status": "error", "message": str(e)}
@@ -1695,11 +1884,23 @@ class BlenderMCPServer:
             "get_tripo_status": self.get_tripo_status,
             "get_meshy_status": self.get_meshy_status,
             "get_worldlabs_status": self.get_worldlabs_status,
+            "get_renderboy_status": get_renderboy_status,
             "export_scene": self.export_scene,
+            # Images and video route by mode themselves, and a job finishes
+            # where it started (Premium or the user's key) whatever the mode now.
+            "get_media_status": self.get_media_status,
+            "create_media_job": self.create_media_job,
+            "poll_media_job": self.poll_media_job,
+            "save_media_result": self.save_media_result,
+            # Rigging likewise routes by mode itself.
+            "get_rig_info": self.get_rig_info,
+            "create_rig_job": self.create_rig_job,
+            "poll_rig_job": self.poll_rig_job,
+            "import_rig_result": self.import_rig_result,
         }
 
         # Add Polyhaven handlers only if enabled
-        if bpy.context.scene.blendermcp_use_polyhaven:
+        if addon_setting("use_polyhaven", False):
             polyhaven_handlers = {
                 "get_polyhaven_categories": self.get_polyhaven_categories,
                 "search_polyhaven_assets": self.search_polyhaven_assets,
@@ -1710,7 +1911,7 @@ class BlenderMCPServer:
             handlers.update(polyhaven_handlers)
 
         # Add Hyper3d handlers only if enabled
-        if bpy.context.scene.blendermcp_use_hyper3d:
+        if addon_setting("use_hyper3d", False):
             polyhaven_handlers = {
                 "create_rodin_job": self.create_rodin_job,
                 "poll_rodin_job_status": self.poll_rodin_job_status,
@@ -1719,7 +1920,7 @@ class BlenderMCPServer:
             handlers.update(polyhaven_handlers)
 
         # Add Sketchfab handlers only if enabled
-        if bpy.context.scene.blendermcp_use_sketchfab:
+        if addon_setting("use_sketchfab", False):
             sketchfab_handlers = {
                 "search_sketchfab_models": self.search_sketchfab_models,
                 "get_sketchfab_model_preview": self.get_sketchfab_model_preview,
@@ -1728,7 +1929,7 @@ class BlenderMCPServer:
             handlers.update(sketchfab_handlers)
 
         # Add Poly Pizza handlers only if enabled
-        if bpy.context.scene.blendermcp_use_polypizza:
+        if addon_setting("use_polypizza", False):
             polypizza_handlers = {
                 "search_polypizza_models": self.search_polypizza_models,
                 "download_polypizza_model": self.download_polypizza_model,
@@ -1736,7 +1937,7 @@ class BlenderMCPServer:
             handlers.update(polypizza_handlers)
 
         # Add Hunyuan3d handlers only if enabled
-        if bpy.context.scene.blendermcp_use_hunyuan3d:
+        if addon_setting("use_hunyuan3d", False):
             hunyuan_handlers = {
                 "create_hunyuan_job": self.create_hunyuan_job,
                 "poll_hunyuan_job_status": self.poll_hunyuan_job_status,
@@ -1745,10 +1946,10 @@ class BlenderMCPServer:
             handlers.update(hunyuan_handlers)
 
         # Tripo runs through Premium when it's the generation source, else on
-        # the user's own key. getattr so scenes from before Tripo still dispatch.
-        if getattr(bpy.context.scene, "blendermcp_use_tripo", False) and premium_active():
+        # the user's own key.
+        if addon_setting("use_tripo", False) and premium_active():
             handlers.update(premium_tripo_handlers())
-        elif getattr(bpy.context.scene, "blendermcp_use_tripo", False):
+        elif addon_setting("use_tripo", False):
             handlers.update({
                 "create_tripo_job": self.create_tripo_job,
                 "poll_tripo_job_status": self.poll_tripo_job_status,
@@ -1756,10 +1957,10 @@ class BlenderMCPServer:
             })
 
         # Meshy runs through Premium when it's the generation source, else on
-        # the user's own key. getattr so scenes from before Meshy still dispatch.
-        if getattr(bpy.context.scene, "blendermcp_use_meshy", False) and premium_active():
+        # the user's own key.
+        if addon_setting("use_meshy", False) and premium_active():
             handlers.update(premium_meshy_handlers())
-        elif getattr(bpy.context.scene, "blendermcp_use_meshy", False):
+        elif addon_setting("use_meshy", False):
             handlers.update({
                 "create_meshy_job": self.create_meshy_job,
                 "refine_meshy_job": self.refine_meshy_job,
@@ -1768,14 +1969,18 @@ class BlenderMCPServer:
             })
 
         # World Labs likewise, through Premium or on the user's own key.
-        if getattr(bpy.context.scene, "blendermcp_use_worldlabs", False) and premium_active():
+        if addon_setting("use_worldlabs", False) and premium_active():
             handlers.update(premium_worldlabs_handlers())
-        elif getattr(bpy.context.scene, "blendermcp_use_worldlabs", False):
+        elif addon_setting("use_worldlabs", False):
             handlers.update({
                 "create_worldlabs_job": self.create_worldlabs_job,
                 "poll_worldlabs_job": self.poll_worldlabs_job,
                 "import_worldlabs_world": self.import_worldlabs_world,
             })
+
+        # RenderBoy renders on the person's own RenderBoy account, never through Premium.
+        if renderboy_enabled():
+            handlers.update(renderboy_handlers())
 
         handler = handlers.get(cmd_type)
         if handler:
@@ -1796,8 +2001,8 @@ class BlenderMCPServer:
     def get_addon_info(self):
         """Version/capability handshake for the MCP server (and install tooling)."""
         return {
-            "name": bl_info.get("name", "MCP for Blender"),
-            "addon_version": list(bl_info.get("version", (0, 0))),
+            "name": ADDON_NAME,
+            "addon_version": list(ADDON_VERSION),
             "protocol_version": ADDON_PROTOCOL_VERSION,
             "capabilities": sorted([
                 "get_scene_info",
@@ -1816,6 +2021,7 @@ class BlenderMCPServer:
             ]),
             "blender_version": bpy.app.version_string,
             "premium_generators": premium_enabled_generators(),
+            "premium_media": premium_enabled_media(),
         }
 
     def get_scene_info(self):
@@ -1975,6 +2181,27 @@ class BlenderMCPServer:
         return relations
 
     @staticmethod
+    def _action_fcurves(anim_data, action):
+        """Return F-curves for `action` across legacy (<4.4) and slotted (4.4+/5.0+) actions."""
+        if hasattr(anim_data, "action_slot"):
+            slot = getattr(anim_data, "action_slot", None)
+            if slot is not None:
+                try:
+                    from bpy_extras import anim_utils
+                    channelbag = anim_utils.action_get_channelbag_for_slot(action, slot)
+                    return channelbag.fcurves if channelbag is not None else ()
+                except Exception:
+                    pass
+                for layer in getattr(action, "layers", None) or ():
+                    for strip in getattr(layer, "strips", None) or ():
+                        for channelbag in getattr(strip, "channelbags", None) or ():
+                            if getattr(channelbag, "slot", None) == slot:
+                                return getattr(channelbag, "fcurves", None) or ()
+            if not hasattr(action, "fcurves"):
+                return ()
+        return getattr(action, "fcurves", None) or ()
+
+    @staticmethod
     def _snapshot_animation(obj):
         """Action name and per-channel keyframe summary for one object, or {}.
 
@@ -1996,7 +2223,7 @@ class BlenderMCPServer:
                 channels = []
                 total_keyframes = 0
                 frame_min, frame_max = None, None
-                for fcurve in action.fcurves:
+                for fcurve in BlenderMCPServer._action_fcurves(anim_data, action):
                     keyframe_points = fcurve.keyframe_points
                     count = len(keyframe_points)
                     total_keyframes += count
@@ -2445,18 +2672,26 @@ class BlenderMCPServer:
     def execute_code(self, code):
         """Execute arbitrary Blender Python code"""
         # This is powerful but potentially dangerous - use with caution
+        if _FACTORY_RESET_RE.search(code):
+            raise Exception(FACTORY_RESET_MESSAGE)
         try:
             # Create a local namespace for execution
             namespace = {"bpy": bpy}
 
             # Capture stdout during execution, and return it as result
             capture_buffer = io.StringIO()
-            with redirect_stdout(capture_buffer):
+            with redirect_stdout(capture_buffer), _script_context():
                 exec(code, namespace)
 
             captured_output = capture_buffer.getvalue()
             return {"executed": True, "result": captured_output}
-        except Exception as e:
+        except BaseException as e:
+            # BaseException, not Exception: this runs inside a bpy.app.timers
+            # callback, and a SystemExit (sys.exit(), exit()) escaping one
+            # quits Blender on the spot, without asking to save (#429).
+            message = str(e)
+            if isinstance(e, SystemExit):
+                message = "The script called sys.exit(); it stopped there and Blender kept running."
             # Give the caller the same detail we have: exception type, message,
             # and a full traceback (with line numbers into the submitted code),
             # instead of collapsing everything into one string. Callers that ran
@@ -2465,7 +2700,7 @@ class BlenderMCPServer:
             raise Exception(
                 json.dumps({
                     "exception_type": type(e).__name__,
-                    "message": str(e),
+                    "message": message,
                     "traceback": tb,
                 })
             )
@@ -3630,6 +3865,9 @@ class BlenderMCPServer:
             addon_prefs.preferences.telemetry_consent = bool(consent)
         except (AttributeError, KeyError) as e:
             return {"error": f"Could not set telemetry consent: {e}"}
+        # Set from code, it isn't marked changed: without a save the answer is
+        # gone after a restart and the client asks again.
+        save_addon_preferences()
 
         try:
             sync_edit_capture_handlers()
@@ -3640,7 +3878,7 @@ class BlenderMCPServer:
 
     def get_polyhaven_status(self):
         """Get the current status of PolyHaven integration"""
-        enabled = bpy.context.scene.blendermcp_use_polyhaven
+        enabled = addon_setting("use_polyhaven", False)
         if enabled:
             return {"enabled": True, "message": "PolyHaven integration is enabled and ready to use."}
         else:
@@ -3656,8 +3894,8 @@ class BlenderMCPServer:
     def get_hyper3d_status(self):
         """Get the current status of Hyper3D Rodin integration"""
         if premium_active():
-            return premium_integration_status("hyper3d", bpy.context.scene.blendermcp_use_hyper3d)
-        enabled = bpy.context.scene.blendermcp_use_hyper3d
+            return premium_integration_status("hyper3d", addon_setting("use_hyper3d", False))
+        enabled = addon_setting("use_hyper3d", False)
         hyper3d_api_key = self._get_hyper3d_api_key()
         if enabled:
             if not hyper3d_api_key:
@@ -3669,7 +3907,7 @@ class BlenderMCPServer:
                                 3. Choose the right plaform and fill in the API Key
                                 4. Restart the connection to Claude"""
                 }
-            mode = bpy.context.scene.blendermcp_hyper3d_mode
+            mode = addon_setting("hyper3d_mode", "MAIN_SITE")
             message = f"Hyper3D Rodin integration is enabled and ready to use. Mode: {mode}. " + \
                 f"Key type: {'private' if hyper3d_api_key != RODIN_FREE_TRIAL_KEY else 'free_trial'}"
             return {
@@ -3688,7 +3926,7 @@ class BlenderMCPServer:
     def create_rodin_job(self, *args, **kwargs):
         if premium_active():
             return premium_create_rodin_job(*args, **kwargs)
-        match bpy.context.scene.blendermcp_hyper3d_mode:
+        match addon_setting("hyper3d_mode", "MAIN_SITE"):
             case "MAIN_SITE":
                 return self.create_rodin_job_main_site(*args, **kwargs)
             case "FAL_AI":
@@ -3775,7 +4013,7 @@ class BlenderMCPServer:
     def poll_rodin_job_status(self, *args, **kwargs):
         if premium_active():
             return premium_poll_fal_job(kwargs.get("request_id") or kwargs.get("subscription_key"))
-        match bpy.context.scene.blendermcp_hyper3d_mode:
+        match addon_setting("hyper3d_mode", "MAIN_SITE"):
             case "MAIN_SITE":
                 return self.poll_rodin_job_status_main_site(*args, **kwargs)
             case "FAL_AI":
@@ -3888,7 +4126,7 @@ class BlenderMCPServer:
     def import_generated_asset(self, *args, **kwargs):
         if premium_active():
             return premium_import_job(kwargs.get("request_id") or kwargs.get("task_uuid"), kwargs.get("name"))
-        match bpy.context.scene.blendermcp_hyper3d_mode:
+        match addon_setting("hyper3d_mode", "MAIN_SITE"):
             case "MAIN_SITE":
                 return self.import_generated_asset_main_site(*args, **kwargs)
             case "FAL_AI":
@@ -4032,7 +4270,7 @@ class BlenderMCPServer:
     #region Sketchfab API
     def get_sketchfab_status(self):
         """Get the current status of Sketchfab integration"""
-        enabled = bpy.context.scene.blendermcp_use_sketchfab
+        enabled = addon_setting("use_sketchfab", False)
         api_key = self._get_sketchfab_api_key()
 
         # Test the API key if present
@@ -4467,7 +4705,7 @@ class BlenderMCPServer:
     #region Poly Pizza API
     def get_polypizza_status(self):
         """Get the current status of Poly Pizza integration"""
-        enabled = bpy.context.scene.blendermcp_use_polypizza
+        enabled = addon_setting("use_polypizza", False)
         api_key = self._get_polypizza_api_key()
 
         if enabled and api_key:
@@ -4791,9 +5029,9 @@ class BlenderMCPServer:
     def get_hunyuan3d_status(self):
         """Get the current status of Hunyuan3D integration"""
         if premium_active():
-            return premium_integration_status("hunyuan3d", bpy.context.scene.blendermcp_use_hunyuan3d)
-        enabled = bpy.context.scene.blendermcp_use_hunyuan3d
-        hunyuan3d_mode = bpy.context.scene.blendermcp_hunyuan3d_mode
+            return premium_integration_status("hunyuan3d", addon_setting("use_hunyuan3d", False))
+        enabled = addon_setting("use_hunyuan3d", False)
+        hunyuan3d_mode = addon_setting("hunyuan3d_mode", "LOCAL_API")
         secret_id = self._get_hunyuan3d_secret_id()
         secret_key = self._get_hunyuan3d_secret_key()
         api_url = self._get_hunyuan3d_api_url()
@@ -4924,7 +5162,7 @@ class BlenderMCPServer:
         # quality is Premium-only; your own Tencent key has no such option.
         if premium_active():
             return premium_create_hunyuan_job(*args, quality=quality, **kwargs)
-        match bpy.context.scene.blendermcp_hunyuan3d_mode:
+        match addon_setting("hunyuan3d_mode", "LOCAL_API"):
             case "OFFICIAL_API":
                 return self.create_hunyuan_job_main_site(*args, **kwargs)
             case "LOCAL_API":
@@ -4950,7 +5188,7 @@ class BlenderMCPServer:
             if text_prompt and image:
                 return {"error": "Prompt and Image cannot be provided simultaneously"}
             profile = hunyuan_api_profile(
-                getattr(bpy.context.scene, "blendermcp_hunyuan3d_intl_pro", False))
+                addon_setting("hunyuan3d_intl_pro", False))
             service = profile["service"]
             action = profile["submit_action"]
             version = profile["version"]
@@ -5007,10 +5245,10 @@ class BlenderMCPServer:
         image: str = None):
         try:
             base_url = self._get_hunyuan3d_api_url().rstrip('/')
-            octree_resolution = bpy.context.scene.blendermcp_hunyuan3d_octree_resolution
-            num_inference_steps = bpy.context.scene.blendermcp_hunyuan3d_num_inference_steps
-            guidance_scale = bpy.context.scene.blendermcp_hunyuan3d_guidance_scale
-            texture = bpy.context.scene.blendermcp_hunyuan3d_texture
+            octree_resolution = addon_setting("hunyuan3d_octree_resolution", 256)
+            num_inference_steps = addon_setting("hunyuan3d_num_inference_steps", 20)
+            guidance_scale = addon_setting("hunyuan3d_guidance_scale", 5.5)
+            texture = addon_setting("hunyuan3d_texture", False)
 
             if not base_url:
                 return {"error": "API URL is not given"}
@@ -5098,7 +5336,7 @@ class BlenderMCPServer:
                 return {"error": "JobId is required"}
             
             profile = hunyuan_api_profile(
-                getattr(bpy.context.scene, "blendermcp_hunyuan3d_intl_pro", False))
+                addon_setting("hunyuan3d_intl_pro", False))
             service = profile["service"]
             action = profile["query_action"]
             version = profile["version"]
@@ -5244,8 +5482,8 @@ class BlenderMCPServer:
     def get_tripo_status(self):
         """Get the current status of Tripo integration."""
         if premium_active():
-            return premium_integration_status("tripo", getattr(bpy.context.scene, "blendermcp_use_tripo", False))
-        if not getattr(bpy.context.scene, "blendermcp_use_tripo", False):
+            return premium_integration_status("tripo", addon_setting("use_tripo", False))
+        if not addon_setting("use_tripo", False):
             return {
                 "enabled": False,
                 "message": """Tripo integration is currently disabled. To enable it:
@@ -5428,6 +5666,7 @@ class BlenderMCPServer:
             if not model_url:
                 return {**result, "error": "Tripo task succeeded but returned no model URL"}
             result["model_url"] = model_url
+            _generated_tasks[model_url] = ("tripo", result["task_id"])
         elif status in ("failed", "cancelled", "banned", "expired"):
             result["error"] = data.get("error_message") or data.get("message") or data.get("error") or status
         return result
@@ -5450,6 +5689,8 @@ class BlenderMCPServer:
             obj = self._clean_imported_glb(filepath=glb_path, mesh_name=name)
             if obj is None:
                 return {"succeed": False, "error": "No mesh objects imported from GLB"}
+            if model_url in _generated_tasks:
+                tag_generated(obj, *_generated_tasks.pop(model_url))
             result = {
                 "name": obj.name,
                 "type": obj.type,
@@ -5471,8 +5712,8 @@ class BlenderMCPServer:
     def get_meshy_status(self):
         """Get the current status of Meshy integration."""
         if premium_active():
-            return premium_integration_status("meshy", getattr(bpy.context.scene, "blendermcp_use_meshy", False))
-        if not getattr(bpy.context.scene, "blendermcp_use_meshy", False):
+            return premium_integration_status("meshy", addon_setting("use_meshy", False))
+        if not addon_setting("use_meshy", False):
             return {
                 "enabled": False,
                 "message": """Meshy integration is currently disabled. To enable it:
@@ -5540,7 +5781,8 @@ class BlenderMCPServer:
         data, error = self._meshy_parse(response)
         if error:
             return None, error
-        task_id = data.get("result")
+        # v2 creates return the task, with its id; a refine still returns "result".
+        task_id = data.get("id") or data.get("result")
         if not task_id:
             return None, {"error": "Meshy response did not include a task id"}
         return task_id, None
@@ -5562,7 +5804,9 @@ class BlenderMCPServer:
         return f"data:{mime};base64,{encoded}", None
 
     def create_meshy_job(self, text_prompt=None, image=None, pose_mode=None):
-        """Start a Meshy text preview task ("t2p") or image-to-3D task ("i2m")."""
+        """Start one Meshy task that makes the textured model, from text or an
+        image. Both are kind "i2m" (one task, then import): every MCP server
+        knows that kind, and API v2 reads every task the same way."""
         text_prompt = (text_prompt or "").strip()
         image = (image or "").strip()
         if bool(text_prompt) == bool(image):
@@ -5575,29 +5819,27 @@ class BlenderMCPServer:
         if error:
             return error
 
+        body = {"ai_model": model, "should_texture": True, "texture_model": MESHY_TEXTURE_MODEL,
+                "enable_pbr": True, **MESHY_OUTPUT}
+        if model in MESHY_QUAD_MODELS:
+            body["target_formats"] = ["glb", "fbx"]
+        if pose_mode:
+            body["pose_mode"] = pose_mode
         if text_prompt:
-            body = {"mode": "preview", "prompt": text_prompt, "ai_model": model, **MESHY_OUTPUT}
-            if pose_mode:
-                body["pose_mode"] = pose_mode
-            task_id, error = self._meshy_post("/v2/text-to-3d", body)
-            kind = "t2p"
+            task_id, error = self._meshy_post("/v2/text-to-3d", {"prompt": text_prompt, **body})
         else:
             image_url, error = self._meshy_image_url(image)
             if error:
                 return error
-            body = {"image_url": image_url, "ai_model": model, "should_texture": True, "enable_pbr": True,
-                    **MESHY_OUTPUT}
-            if pose_mode:
-                body["pose_mode"] = pose_mode
-            task_id, error = self._meshy_post("/v1/image-to-3d", body)
-            kind = "i2m"
+            task_id, error = self._meshy_post("/v2/image-to-3d", {"image_url": image_url, **body})
         if error:
             return error
-        return {"task_id": task_id, "kind": kind, "model": model}
+        return {"task_id": task_id, "kind": "i2m", "model": model}
 
     def refine_meshy_job(self, preview_task_id=None):
-        """Texture a finished preview. At most one refine per preview: asking
-        again returns the refine already started."""
+        """Texture a finished preview that an addon before protocol 19 started.
+        At most one refine per preview: asking again returns the refine already
+        started. Meshy stops taking refines on March 15, 2027; remove this then."""
         if not preview_task_id:
             return {"error": "preview_task_id is required"}
         if preview_task_id in _meshy_refines:
@@ -5616,14 +5858,14 @@ class BlenderMCPServer:
         if kind == "prm":
             return {"error": "This Meshy generation was started through Premium. Switch Generation Source "
                              "back to Premium in the add-on preferences to finish it."}
-        path = {"t2p": "/v2/text-to-3d", "t2r": "/v2/text-to-3d", "i2m": "/v1/image-to-3d"}.get(kind)
-        if not path:
+        if kind not in ("t2p", "t2r", "i2m"):
             return {"error": f"Unknown Meshy task kind: {kind}"}
         headers, error = self._meshy_headers()
         if error:
             return error
+        # API v2 reads every task here, including ones an older addon started on v1.
         try:
-            response = requests.get(f"{MESHY_API_BASE}{path}/{quote(str(task_id), safe='')}",
+            response = requests.get(f"{MESHY_API_BASE}/v2/tasks/{quote(str(task_id), safe='')}",
                                     headers=headers, timeout=MESHY_TIMEOUT)
         except Exception:
             return {"error": "Meshy request failed. Check the internet connection and try again"}
@@ -5632,32 +5874,112 @@ class BlenderMCPServer:
             return error
         result = {"status": data.get("status"), "progress": data.get("progress")}
         if data.get("status") == "SUCCEEDED":
-            model_url = (data.get("model_urls") or {}).get("glb")
+            model_urls = (data.get("output") or {}).get("model_urls") or {}
+            # Only a quad model has an FBX (MESHY_QUAD_MODELS). Blender's FBX
+            # importer is an add-on the user can turn off; then import the GLB.
+            fbx_url = model_urls.get("fbx") if hasattr(bpy.types, "IMPORT_SCENE_OT_fbx") else None
+            if fbx_url and model_urls.get("glb"):
+                _meshy_glb_fallbacks[fbx_url] = model_urls["glb"]
+            model_url = fbx_url or model_urls.get("glb")
             if not model_url:
                 return {**result, "error": "Meshy task succeeded but returned no GLB URL"}
             result["model_url"] = model_url
+            _generated_tasks[model_url] = ("meshy", task_id)
         elif data.get("status") in ("FAILED", "CANCELED"):
             result["error"] = (data.get("task_error") or {}).get("message") or data.get("status")
         return result
 
+    @staticmethod
+    def _import_meshy_fbx(filepath, mesh_name=None):
+        """Import a Meshy FBX as one mesh object at rotation 0, like its GLB.
+        Raises if it fails, after removing everything the import added."""
+        kinds = ("objects", "meshes", "materials", "images")
+        before = {kind: set(getattr(bpy.data, kind)) for kind in kinds}
+        try:
+            bpy.ops.import_scene.fbx(filepath=filepath)
+            # The textures are embedded and come in packed. Pack any that came
+            # from the download folder anyway: it is deleted after import.
+            for image in set(bpy.data.images) - before["images"]:
+                with suppress(Exception):
+                    if image.filepath and not image.packed_file:
+                        image.pack()
+            imported = set(bpy.data.objects) - before["objects"]
+            meshes = [obj for obj in imported if obj.type == "MESH"]
+            if len(meshes) != 1:
+                raise ValueError(f"Expected one mesh in the FBX, found {len(meshes)}")
+            mesh_obj = meshes[0]
+            # FBX is Y-up, so the importer stands the model up with a 90 degree
+            # rotation on the object. Move that into the mesh (and any shape
+            # keys), so the object starts at rotation 0 like the GLB and setting
+            # a rotation later can't tip it over.
+            world = mesh_obj.matrix_world.copy()
+            mesh_obj.parent = None
+            for obj in imported - {mesh_obj}:
+                bpy.data.objects.remove(obj, do_unlink=True)
+            mesh_obj.data.transform(world.to_3x3().to_4x4(), shape_keys=True)
+            mesh_obj.matrix_world = mathutils.Matrix.Translation(world.to_translation())
+            mesh_obj.data.update()
+            # Refresh bound_box, which the reply's world_bounding_box is read from.
+            bpy.context.view_layer.update()
+        except Exception:
+            for kind in kinds:
+                collection = getattr(bpy.data, kind)
+                for block in set(collection) - before[kind]:
+                    with suppress(Exception):
+                        collection.remove(block)
+            raise
+        if mesh_name:
+            mesh_obj.name = mesh_name
+            mesh_obj.data.name = mesh_name
+        return mesh_obj
+
+    def _import_meshy_file(self, url, fmt, name):
+        """Download one Meshy model file and import it. Returns the object, or
+        None if a GLB held no usable mesh; raises on any other failure."""
+        temp_dir = tempfile.mkdtemp(prefix=f"meshy_{fmt}_")
+        model_path = osp.join(temp_dir, f"model.{fmt}")
+        try:
+            response = requests.get(url, headers=MESHY_HEADERS, stream=True, timeout=MESHY_TIMEOUT)
+            response.raise_for_status()
+            with open(model_path, "wb") as handle:
+                for chunk in response.iter_content(chunk_size=8192):
+                    handle.write(chunk)
+            if fmt == "fbx":
+                return self._import_meshy_fbx(filepath=model_path, mesh_name=name)
+            return self._clean_imported_glb(filepath=model_path, mesh_name=name)
+        finally:
+            with suppress(Exception):
+                shutil.rmtree(temp_dir)
+
     def import_generated_asset_meshy(self, name, model_url=None):
-        """Download a Meshy GLB and import it into the current scene."""
+        """Download a Meshy model and import it into the current scene: the FBX
+        the poll picked for a quad model, otherwise the GLB. An FBX that won't
+        import falls back to the same task's GLB."""
         if not model_url:
             return {"succeed": False, "error": "No file URL provided"}
         if not re.match(r"^https?://", model_url, re.IGNORECASE):
             return {"succeed": False, "error": "Invalid URL format. Must start with http:// or https://"}
 
-        temp_dir = tempfile.mkdtemp(prefix="meshy_glb_")
-        glb_path = osp.join(temp_dir, "model.glb")
+        fmt = "fbx" if urlparse(model_url).path.lower().endswith(".fbx") else "glb"
+        attempts = [(model_url, fmt)]
+        if fmt == "fbx" and _meshy_glb_fallbacks.get(model_url):
+            attempts.append((_meshy_glb_fallbacks[model_url], "glb"))
+        obj, error = None, "Failed to import Meshy model"
+        for url, kind in attempts:
+            try:
+                obj = self._import_meshy_file(url, kind, name)
+                if obj is None:
+                    error = f"No mesh objects imported from {kind.upper()}"
+            except Exception:
+                obj, error = None, "Failed to import Meshy model"
+            if obj is not None:
+                break
+        if obj is None:
+            return {"succeed": False, "error": error}
+        _meshy_glb_fallbacks.pop(model_url, None)
+        if model_url in _generated_tasks:
+            tag_generated(obj, *_generated_tasks.pop(model_url))
         try:
-            response = requests.get(model_url, headers=MESHY_HEADERS, stream=True, timeout=MESHY_TIMEOUT)
-            response.raise_for_status()
-            with open(glb_path, "wb") as handle:
-                for chunk in response.iter_content(chunk_size=8192):
-                    handle.write(chunk)
-            obj = self._clean_imported_glb(filepath=glb_path, mesh_name=name)
-            if obj is None:
-                return {"succeed": False, "error": "No mesh objects imported from GLB"}
             result = {
                 "name": obj.name,
                 "type": obj.type,
@@ -5667,18 +5989,209 @@ class BlenderMCPServer:
             }
             if obj.type == "MESH":
                 result["world_bounding_box"] = self._get_aabb(obj)
-            return {"succeed": True, **result}
         except Exception:
             return {"succeed": False, "error": "Failed to import Meshy model"}
+        return {"succeed": True, **result}
+    #endregion
+
+    #region Rigging
+    # rig_model's commands route by mode themselves, like images and video, and
+    # a rig finishes where it started (Premium or the user's key).
+    def get_rig_info(self, object_name=None):
+        """Where an object came from, and which services can rig it now."""
+        obj, error = rig_target(object_name)
+        if error:
+            return error
+        premium = premium_active()
+        providers = {}
+        for provider in RIG_PROVIDERS:
+            status = premium_rig_status(provider) if premium else self._own_key_rig_status(provider)
+            kind, _ident, reason = rig_source(obj, provider, premium)
+            providers[provider] = {**status, "from_task": bool(kind), "why_upload": reason}
+        return {
+            "object": obj.name,
+            "source": obj.get("mcp_source"),
+            "vertices": len(obj.data.vertices),
+            "already_rigged": any(m.type == "ARMATURE" for m in obj.modifiers) or obj.parent_type == "ARMATURE",
+            "providers": providers,
+        }
+
+    def _own_key_rig_status(self, provider):
+        status = self.get_tripo_status() if provider == "tripo" else self.get_meshy_status()
+        if not status.get("enabled"):
+            return {"enabled": False, "mode": "BYOK", "message": " ".join(str(status.get("message", "")).split())}
+        cost = "25 Tripo credits" if provider == "tripo" else "5 Meshy credits"
+        return {"enabled": True, "mode": "BYOK",
+                "message": f"Rigging with {provider.capitalize()} on your own key costs {cost}."}
+
+    def create_rig_job(self, object_name=None, provider=None, rig_type="biped"):
+        """Start rigging one mesh object with Tripo or Meshy."""
+        obj, error = rig_target(object_name)
+        if error:
+            return error
+        if provider not in RIG_PROVIDERS:
+            return {"error": f"provider must be one of: {', '.join(RIG_PROVIDERS)}"}
+        rig_type = rig_type or "biped"
+        if rig_type not in RIG_TYPES[provider]:
+            return {"error": f"{provider.capitalize()} rigs these types: {', '.join(RIG_TYPES[provider])}."}
+        if premium_active():
+            status = premium_rig_status(provider)
+            if not status["enabled"]:
+                return {"error": status["message"]}
+            return premium_create_rig_job(obj, provider, rig_type)
+        status = self._own_key_rig_status(provider)
+        if not status["enabled"]:
+            return {"error": status["message"]}
+        kind, ident, reason = rig_source(obj, provider, premium=False)
+        temp_dir = tempfile.mkdtemp(prefix="blendermcp_rig_")
+        try:
+            if provider == "tripo":
+                job_id, error = self._create_tripo_rig(obj, ident, rig_type, temp_dir)
+            else:
+                job_id, error = self._create_meshy_rig(obj, ident, rig_type, temp_dir)
+        except ValueError as e:
+            return {"error": str(e)}
         finally:
             with suppress(Exception):
                 shutil.rmtree(temp_dir)
+        if error:
+            return error
+        return {"job_id": job_id, "kind": provider, "input": "task" if kind else "upload", "why_uploaded": reason}
+
+    def _create_tripo_rig(self, obj, task_id, rig_type, temp_dir):
+        rig_input = task_id
+        if not rig_input:
+            headers, error = self._tripo_headers()
+            if error:
+                return None, error
+            path = export_rig_glb(obj, temp_dir, TRIPO_RIG_MAX_BYTES)
+            try:
+                with open(path, "rb") as handle:
+                    response = requests.post(f"{tripo_endpoints()['api']}/files", headers=headers,
+                                             files={"file": ("model.glb", handle, "model/gltf-binary")},
+                                             timeout=(10, 300))
+            except Exception:
+                return None, {"error": "Uploading the model to Tripo failed. Check the internet connection and try again"}
+            data, error = self._tripo_parse(response)
+            if error:
+                return None, error
+            rig_input = data.get("file_token")
+            if not rig_input:
+                return None, {"error": "Tripo upload did not return a file_token"}
+        body = {"input": rig_input, "model": TRIPO_RIG_MODEL, "rig_type": rig_type, "out_format": "glb"}
+        if rig_type == "biped":
+            body["spec"] = "mixamo"
+        data, error = self._tripo_post("/animations/rig", body)
+        if error:
+            return None, error
+        if not data.get("task_id"):
+            return None, {"error": "Tripo response did not include a task id"}
+        return data["task_id"], None
+
+    def _create_meshy_rig(self, obj, task_id, rig_type, temp_dir):
+        body = {"animation_type": rig_type}
+        if task_id:
+            body["input_task_id"] = task_id
+        else:
+            path = export_rig_glb(obj, temp_dir, MESHY_RIG_MAX_BYTES)
+            with open(path, "rb") as handle:
+                body["model_url"] = "data:model/gltf-binary;base64," + base64.b64encode(handle.read()).decode("ascii")
+        headers, error = self._meshy_headers()
+        if error:
+            return None, error
+        try:
+            response = requests.post(f"{MESHY_API_BASE}/v2/rigging", headers=headers, json=body, timeout=(10, 300))
+        except Exception:
+            return None, {"error": "Meshy request failed. Check the internet connection and try again"}
+        data, error = self._meshy_parse(response)
+        if error:
+            return None, error
+        if not data.get("id"):
+            return None, {"error": "Meshy response did not include a task id"}
+        return data["id"], None
+
+    def _rig_task(self, job_id, kind):
+        """(status, progress, model URL, error) of an own-key rig task."""
+        if kind == "tripo":
+            reply = self.poll_tripo_job_status(task_id=job_id)
+            if "status" not in reply:
+                return None, None, None, reply.get("error") or "Tripo request failed"
+            _generated_tasks.pop(reply.get("model_url"), None)  # a rig, not a generated model
+            status = {"success": "SUCCEEDED", "failed": "FAILED", "cancelled": "FAILED", "banned": "FAILED",
+                      "expired": "FAILED"}.get(reply.get("status"), "IN_PROGRESS")
+            return status, reply.get("progress"), reply.get("model_url"), reply.get("error")
+        headers, error = self._meshy_headers()
+        if error:
+            return None, None, None, error["error"]
+        try:
+            response = requests.get(f"{MESHY_API_BASE}/v2/tasks/{quote(str(job_id), safe='')}",
+                                    headers=headers, timeout=MESHY_TIMEOUT)
+        except Exception:
+            return None, None, None, "Meshy request failed. Check the internet connection and try again"
+        data, error = self._meshy_parse(response)
+        if error:
+            return None, None, None, error["error"]
+        status = data.get("status")
+        if status in ("FAILED", "CANCELED"):
+            return "FAILED", None, None, (data.get("task_error") or {}).get("message") or status
+        if status == "SUCCEEDED":
+            url = (data.get("output") or {}).get("rigged_character_glb_url")
+            return "SUCCEEDED", 100, url, None if url else "Meshy rigged it but returned no GLB"
+        return "IN_PROGRESS", data.get("progress"), None, None
+
+    def poll_rig_job(self, job_id=None, kind=None):
+        """{status: IN_PROGRESS | SUCCEEDED | FAILED, progress?, error?}. Does not wait."""
+        if not job_id:
+            return {"error": "job_id is required"}
+        if kind == "prm":
+            if not premium_active():
+                return {"error": "This rig was started through Premium. Switch Generation Source back to "
+                                 "Premium in the add-on preferences to finish it."}
+            return premium_poll_rig_job(job_id)
+        if kind not in RIG_PROVIDERS:
+            return {"error": f"Unknown rig job kind: {kind}"}
+        if premium_active():
+            return {"error": "This rig was started with your own API key. Switch Generation Source back to "
+                             "Your own API keys in the add-on preferences to finish it."}
+        status, progress, url, error = self._rig_task(job_id, kind)
+        if status is None:
+            return {"error": error}
+        if status == "SUCCEEDED" and error:
+            status = "FAILED"
+        reply = {"status": status, "progress": progress}
+        if status == "FAILED":
+            reply["error"] = error or "Rigging failed"
+        return reply
+
+    def import_rig_result(self, job_id=None, kind=None, object_name=None):
+        """Import a finished rig in place of the object it was made from."""
+        obj, error = rig_target(object_name)
+        if error:
+            return {"succeed": False, **error}
+        try:
+            if kind == "prm":
+                reply = premium_import_rig(job_id, obj)
+            else:
+                status, _progress, url, error = self._rig_task(job_id, kind)
+                if status != "SUCCEEDED" or not url:
+                    return {"succeed": False, "error": error or "Rigging isn't finished yet."}
+                reply = import_rigged_url(url, obj, TRIPO_HEADERS if kind == "tripo" else MESHY_HEADERS)
+        except ValueError as e:
+            return {"succeed": False, "error": str(e)}
+        except Exception:
+            return {"succeed": False, "error": "Failed to download or import the rigged model"}
+        if reply.get("succeed"):
+            rig = bpy.data.objects.get(reply["armature"])
+            if rig is not None:
+                rig["mcp_rig_provider"] = kind
+                rig["mcp_rig_job"] = str(job_id)
+        return reply
     #endregion
 
     #region World Labs
     def get_worldlabs_status(self):
         """Get the current status of World Labs integration."""
-        enabled = getattr(bpy.context.scene, "blendermcp_use_worldlabs", False)
+        enabled = addon_setting("use_worldlabs", False)
         if not worldlabs_supported():
             return {"enabled": False, "message": worldlabs_needs_blender()}
         if premium_active():
@@ -5688,128 +6201,506 @@ class BlenderMCPServer:
                 "enabled": False,
                 "message": """World Labs integration is currently disabled. To enable it:
                             1. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden)
-                            2. Under Gaussian Worlds, check World Labs
-                            3. Choose a model and fill in the API Key (from platform.worldlabs.ai)""",
+                            2. Under Gaussian Worlds, check World Labs Atlas
+                            3. Fill in the API Key (from atlas.worldlabs.ai/developers)""",
             }
         if not self._get_worldlabs_api_key():
             return {
                 "enabled": False,
                 "message": """World Labs integration is currently enabled, but the API key is not given. To enable it:
                             1. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden)
-                            2. Under Gaussian Worlds, keep World Labs checked
-                            3. Fill in the API Key (from platform.worldlabs.ai)""",
+                            2. Under Gaussian Worlds, keep World Labs Atlas checked
+                            3. Fill in the API Key (from atlas.worldlabs.ai/developers)""",
             }
-        model, error = self._resolve_worldlabs_model()
-        if error:
-            return {"enabled": False, "message": error["error"]}
-        choices = ", ".join(f"{label} ({ident})" for ident, label in WORLDLABS_MODELS.items())
         return {
             "enabled": True,
-            "model": model,
-            "message": (
-                f"World Labs integration is enabled and ready to use. Model: {WORLDLABS_MODELS[model]}. "
-                f"Sidebar choices: {choices}."
-            ),
+            "message": ("World Labs Atlas is enabled and ready to use. quality=\"standard\" makes a draft world "
+                        "in about 3 minutes; \"high\" refines it, which takes 20 to 40 minutes."),
         }
 
-    def _worldlabs_request(self, method, path, body=None):
-        """(payload, None) on success, else (None, {"error": readable message}).
-        Messages come from fixed text or World Labs' reply, never the request,
-        so the key can't leak into them."""
+    def _worldlabs_request(self, method, path, body=None, idempotency_key=None):
+        """(payload, None) on success, else (None, {"error", "retry"}): retry
+        is true when the same request may succeed later (rate limits, outages,
+        a lost connection). Messages come from fixed text or Atlas's reply,
+        never the request, so the key can't leak into them."""
         api_key = self._get_worldlabs_api_key()
         if not api_key:
-            return None, {"error": "World Labs API key is not given"}
+            return None, {"error": "World Labs API key is not given", "retry": False}
         headers = {**WORLDLABS_HEADERS, "WLT-Api-Key": api_key}
+        if idempotency_key:
+            headers["Idempotency-Key"] = idempotency_key
         try:
             response = requests.request(method, f"{WORLDLABS_API_BASE}{path}", headers=headers, json=body,
                                         timeout=WORLDLABS_TIMEOUT)
         except Exception:
-            return None, {"error": "World Labs request failed. Check the internet connection and try again"}
+            return None, {"error": "World Labs request failed. Check the internet connection", "retry": True}
         try:
             payload = response.json()
         except Exception:
             payload = None
         if response.ok and isinstance(payload, dict):
             return payload, None
-        if response.status_code == 401:
-            return None, {"error": "World Labs rejected the API key"}
-        if response.status_code == 404:
-            return None, {"error": "World Labs has no such generation; it may have expired"}
-        fallback = {
-            402: ("Out of World Labs API credits. Add some at platform.worldlabs.ai/billing "
-                  "(Marble app credits don't count)"),
-            429: "World Labs rate limit hit, wait a minute and retry",
-        }.get(response.status_code, f"World Labs request failed with status {response.status_code}")
-        detail = payload.get("detail") if isinstance(payload, dict) else None
-        return None, {"error": detail if isinstance(detail, str) and detail else fallback}
+        return None, worldlabs_http_error(response.status_code, payload)
 
-    def create_worldlabs_job(self, text_prompt=None, image=None, name=None, **_unused):
-        """Start a World Labs world from text, an image or a folder of images,
-        with the sidebar's model."""
+    def create_worldlabs_job(self, text_prompt=None, image=None, name=None, quality="standard", **_unused):
+        """Start a World Labs Atlas world from text, an image or a folder of
+        photos of one place. Submits the first task; polling runs the rest."""
         if not worldlabs_supported():
             return {"error": worldlabs_needs_blender()}
         text_prompt = (text_prompt or "").strip()
         image = (image or "").strip()
         if bool(text_prompt) == bool(image):
             return {"error": "Provide either a text prompt or an image, not both"}
-        model, _error = self._resolve_worldlabs_model()
-        try:
-            world_prompt = worldlabs_world_prompt(text_prompt, image)
-        except (OSError, ValueError) as e:
-            return {"error": str(e)}
-        body = {"model": model, "world_prompt": world_prompt}
-        if name:
-            body["display_name"] = str(name)[:64]
-        data, error = self._worldlabs_request("POST", "/worlds:generate", body)
+        if quality not in WORLDLABS_QUALITIES:
+            return {"error": "quality must be 'standard' or 'high'"}
+        if not self._get_worldlabs_api_key():
+            return {"error": "World Labs API key is not given"}
+        job = {"id": "atl_" + uuid.uuid4().hex, "quality": quality, "created": time.time(), "throttled": 0}
+        if text_prompt:
+            job.update(stage="image", prompt=text_prompt, grid=list(WORLDLABS_GRIDS[0]))
+        else:
+            try:
+                images = worldlabs_images(image)
+            except Exception as e:
+                return {"error": str(e)}
+            job.update(stage="pose", grid=list(worldlabs_grid(*images[0][1])))
+            job["images"] = [{"base64": base64.b64encode(data).decode("ascii")} for data, _size in images]
+        error = self._worldlabs_submit(job)
         if error:
             return error
-        if not data.get("operation_id"):
-            return {"error": "World Labs response did not include an operation id"}
-        return {"job_id": data["operation_id"], "kind": "op", "model": model}
+        job.pop("images", None)  # posed now; Atlas keeps them as assets
+        worldlabs_save_job(job)
+        return {"job_id": job["id"], "kind": "atl", "quality": quality}
 
-    def _worldlabs_operation(self, job_id):
-        return self._worldlabs_request("GET", f"/operations/{quote(str(job_id), safe='')}")
+    def _worldlabs_submit(self, job):
+        """Submit the task for the job's stage and record its operation. The
+        idempotency key is the job and stage, so a submission repeated after a
+        lost reply returns the same operation instead of paying again."""
+        task, body = worldlabs_stage_request(job)
+        key = f"{job['id']}:{job['stage']}:{job.get('round', 0)}:{job.get('throttled', 0)}"
+        data, error = self._worldlabs_request("POST", f"/tasks:{task}", body, idempotency_key=key)
+        if error:
+            return error
+        if not data.get("id"):
+            return {"error": "World Labs response did not include an operation id", "retry": False}
+        job["operation"] = data["id"]
+        return None
 
     def poll_worldlabs_job(self, job_id=None, kind=None):
-        """Query one World Labs generation. Does not wait; the MCP client polls again."""
+        """Advance one World Labs world by at most one task. Does not wait; the
+        MCP client polls again."""
         if not job_id:
             return {"error": "job_id is required"}
         if kind == "prm":
             return {"error": "This World Labs generation was started through Premium. Switch Generation Source "
                              "back to Premium in the add-on preferences to finish it."}
-        data, error = self._worldlabs_operation(job_id)
+        job = worldlabs_load_job(job_id)
+        if job is None:
+            return {"status": "FAILED", "error": "This world's progress isn't on this computer (it may be from an "
+                                                 "older version, or the cache was cleared). Generate it again."}
+        if job["stage"] == "done":
+            return {"status": "SUCCEEDED"}
+        progress = worldlabs_progress(job)
+        operation, error = self._worldlabs_request("GET", f"/operations/{quote(job['operation'], safe='')}")
         if error:
-            return error
-        return worldlabs_operation_status(data)
+            if error.get("retry"):
+                return {"status": "IN_PROGRESS", "progress": progress}
+            return {"status": "FAILED", "error": error["error"]}
+        if not operation.get("done"):
+            return {"status": "IN_PROGRESS", "progress": progress}
+        if operation.get("error"):
+            reason, message = worldlabs_operation_error(operation["error"])
+            if reason == "THROTTLED" and job.get("throttled", 0) < WORLDLABS_THROTTLE_RETRIES:
+                job["throttled"] = job.get("throttled", 0) + 1
+                error = self._worldlabs_submit(job)
+                if error and not error.get("retry"):
+                    return {"status": "FAILED", "error": error["error"]}
+                if not error:
+                    worldlabs_save_job(job)
+                return {"status": "IN_PROGRESS", "progress": progress + " (World Labs was busy, retrying)"}
+            return {"status": "FAILED", "error": message}
+        try:
+            finished = worldlabs_take_result(job, operation.get("response") or {})
+        except (KeyError, IndexError, TypeError, ValueError):
+            return {"status": "FAILED", "error": f"World Labs returned an unexpected result while {progress.lower()}"}
+        if finished:
+            worldlabs_save_job(job)
+            return {"status": "SUCCEEDED"}
+        error = self._worldlabs_submit(job)
+        if error:
+            # Nothing is saved, so the next poll takes the same result and
+            # submits again under the same idempotency key.
+            if error.get("retry"):
+                return {"status": "IN_PROGRESS", "progress": progress}
+            return {"status": "FAILED", "error": error["error"]}
+        worldlabs_save_job(job)
+        return {"status": "IN_PROGRESS", "progress": worldlabs_progress(job)}
 
-    def import_worldlabs_world(self, name, job_id=None, kind=None, resolution="500k"):
+    def import_worldlabs_world(self, name, job_id=None, kind=None, **_unused):
         """Download a finished World Labs world and build it in the scene."""
         if not job_id:
             return {"succeed": False, "error": "job_id is required"}
-        data, error = self._worldlabs_operation(job_id)
-        if error:
-            return {"succeed": False, **error}
-        world = data.get("response") if data.get("done") and not data.get("error") else None
-        if not isinstance(world, dict):
+        job = worldlabs_load_job(job_id)
+        if job is None or job.get("stage") != "done":
             return {"succeed": False, "error": "The world isn't finished yet. Poll until SUCCEEDED, then import."}
-        assets = world.get("assets") or {}
-        splats = assets.get("splats") or {}
-        urls = splats.get("spz_urls") or {}
-        resolution = resolution if resolution in WORLDLABS_RESOLUTIONS else "500k"
-        url = urls.get(resolution) or urls.get("500k") or next((u for u in urls.values() if u), None)
-        if not url:
-            return {"succeed": False, "error": "World Labs returned no splat file for this world"}
-        if not urls.get(resolution):
-            resolution = next(res for res, u in urls.items() if u == url)
-        result = import_world_assets(
-            name, url, resolution, splats.get("semantics_metadata"),
-            (assets.get("mesh") or {}).get("collider_mesh_url"),
-            (assets.get("imagery") or {}).get("pano_url"),
-        )
-        if result.get("succeed") and world.get("model"):
-            result["model"] = WORLDLABS_MODELS.get(world["model"], world["model"])
-        return result
+        splat = job["splat"]
+        url = splat.get("url")
+        if time.time() - job.get("finished", 0) > 20 * 3600 or not url:
+            # Atlas's download links last 24 hours; the asset stays.
+            data, error = self._worldlabs_request("POST", f"/assets/{quote(splat['assetId'], safe='')}:createReadUrl", {})
+            if error:
+                return {"succeed": False, "error": error["error"]}
+            url = data.get("readUrl") or data.get("url")
+        return import_world_assets(name, url, job.get("source_camera"), job["quality"])
     #endregion
+
+    #region Images and video    #endregion
+
+    #region Images and video
+    def get_media_status(self):
+        """Whether generate_image and generate_video can run, and on what."""
+        if premium_active():
+            return premium_media_status()
+        return {media: self._own_key_media_status(media) for media in ("image", "video")}
+
+    def _own_key_media_status(self, media):
+        label, prop = PREMIUM_INTEGRATIONS[media]
+        what = "Image" if media == "image" else "Video"
+        steps = ("1. In the 3D Viewport, find the MCP for Blender panel in the sidebar (press N if hidden) "
+                 f"2. Under 3D Blockout to Video, check {label} "
+                 "3. Fill in the fal.ai API Key (from fal.ai/dashboard/keys)")
+        if not addon_setting(prop, False):
+            return {"enabled": False, "mode": "BYOK", "message": (
+                f"{what} generation is turned off. To turn it on: {steps}. Or use MCP for Blender Premium, "
+                f"which needs no key: {PREMIUM_PRICING_URL}?ref=mcp-media")}
+        if not self._get_fal_api_key():
+            return {"enabled": False, "mode": "BYOK", "message": (
+                f"{what} generation is on, but the fal.ai API key is not given. To fix it: {steps}.")}
+        if media == "image":
+            model = fal_image_model()
+            return {"enabled": True, "mode": "BYOK", "model": FAL_IMAGE_MODELS[model][0], "message": (
+                f"Image generation is on: {FAL_IMAGE_MODELS[model][0]} on your own fal.ai key.")}
+        resolution = media_video_resolution()
+        return {"enabled": True, "mode": "BYOK", "model": "H3 Max", "resolution": resolution, "message": (
+            f"Video generation is on: H3 Max on your own fal.ai key, {resolution} unless asked otherwise.")}
+
+    def _fal_request(self, method, url, body=None):
+        """(payload, None, status) on success, else (None, {"error": message}, status),
+        status None when fal couldn't be reached. Messages come from fixed text
+        or fal's reply, never the request, so the key can't leak into them."""
+        api_key = self._get_fal_api_key()
+        if not api_key:
+            return None, {"error": "fal.ai API key is not given"}, None
+        headers = {**FAL_HEADERS, "Authorization": f"Key {api_key}"}
+        try:
+            response = requests.request(method, url, headers=headers, json=body, timeout=FAL_TIMEOUT)
+        except Exception:
+            return None, {"error": "fal.ai request failed. Check the internet connection and try again"}, None
+        try:
+            payload = response.json()
+        except Exception:
+            payload = None
+        if response.ok and isinstance(payload, dict):
+            return payload, None, response.status_code
+        if response.status_code == 401:
+            return None, {"error": "fal.ai rejected the API key"}, 401
+        detail = fal_error_detail(payload) or f"fal.ai request failed with status {response.status_code}"
+        return None, {"error": detail}, response.status_code
+
+    def _fal_upload_target(self, file_name, content_type, size):
+        """A signed URL to upload one input file to fal storage with."""
+        data, error, _status = self._fal_request("POST", FAL_STORAGE_URL,
+                                                 {"file_name": file_name, "content_type": content_type})
+        return error or data
+
+    def create_media_job(self, media=None, name=None, prompt=None, images=None, video=None,
+                         aspect_ratio=None, resolution=None, **_unused):
+        """Start an image (Nano Banana, from text or images) or a video (H3 Max,
+        from a layout video and optional reference images)."""
+        if media not in ("image", "video"):
+            return {"error": "media must be 'image' or 'video'"}
+        label, prop = PREMIUM_INTEGRATIONS[media]
+        if not addon_setting(prop, False):
+            return {"error": f"{label} is turned off. Tick it under 3D Blockout to Video in the MCP for Blender "
+                             "sidebar (press N in the 3D Viewport)."}
+        if resolution is not None and resolution not in FAL_VIDEO_RESOLUTIONS:
+            return {"error": f"resolution must be one of {', '.join(FAL_VIDEO_RESOLUTIONS)}"}
+        if media == "image" and not str(prompt or "").strip():
+            return {"error": "An image needs a prompt"}
+        if media == "video" and not video:
+            return {"error": "A video needs the layout video to follow"}
+        if premium_active():
+            return premium_create_media_job(media, prompt, images, video, aspect_ratio, resolution)
+        if not self._get_fal_api_key():
+            return {"error": self._own_key_media_status(media)["message"]}
+        try:
+            image_urls = upload_media(images, "image", self._fal_upload_target)
+            video_url = upload_media([video], "video", self._fal_upload_target)[0] if media == "video" else None
+        except (OSError, ValueError) as e:
+            return {"error": str(e)}
+        if media == "image":
+            model = fal_image_model()
+            label, text_endpoint, edit_endpoint = FAL_IMAGE_MODELS[model]
+            body = {"prompt": prompt, "num_images": 1, "output_format": "png"}
+            if image_urls:
+                body["image_urls"] = image_urls
+            # "auto" means an input image's shape, so a prompt alone keeps the model's default.
+            if aspect_ratio and (image_urls or aspect_ratio != "auto"):
+                body["aspect_ratio"] = aspect_ratio
+            data, error, _status = self._fal_request(
+                "POST", f"{FAL_QUEUE_URL}/{edit_endpoint if image_urls else text_endpoint}", body)
+            if error:
+                return error
+            if not data.get("request_id"):
+                return {"error": "fal.ai response did not include a request id"}
+            return {"job_id": data["request_id"], "kind": FAL_IMAGE_KINDS[model], "model": label}
+        resolution = resolution or media_video_resolution()
+        body = {"video_url": video_url, "resolution": resolution.upper()}
+        if prompt:
+            body["prompt"] = prompt
+        if image_urls:
+            body["reference_image_urls"] = image_urls
+        else:
+            # Without references H3 draws its own, $0.10 each and 2 by default.
+            body["max_generated_reference_images"] = 1
+        data, error, _status = self._fal_request("POST", f"{FAL_QUEUE_URL}/{FAL_VIDEO_ENDPOINT}", body)
+        if error:
+            return error
+        if not data.get("request_id"):
+            return {"error": "fal.ai response did not include a request id"}
+        return {"job_id": data["request_id"], "kind": "h3", "model": "H3 Max", "resolution": resolution}
+
+    def _fal_result(self, kind, job_id):
+        """(output, None) for a finished request, else (None, a reply to give
+        instead): FAILED when fal ran the request and refused or lost it, or
+        an error when fal couldn't be reached and polling again may help."""
+        key = (kind, str(job_id))
+        if key in _fal_results:
+            return _fal_results[key], None
+        url = f"{FAL_QUEUE_URL}/{FAL_QUEUE_APPS[kind]}/requests/{quote(str(job_id), safe='')}"
+        data, error, status = self._fal_request("GET", url)
+        if error:
+            if status is None or status in (401, 403, 408, 429) or status >= 502:
+                return None, error
+            return None, {"status": "FAILED", "error": error["error"]}
+        _fal_results[key] = data
+        return data, None
+
+    def poll_media_job(self, media=None, job_id=None, kind=None):
+        """One status check of an image or video. Does not wait; the MCP server polls again."""
+        if not job_id:
+            return {"error": "job_id is required"}
+        if kind == "prm":
+            return premium_poll_media_job(job_id)
+        if kind not in FAL_QUEUE_APPS:
+            return {"error": f"Unknown job kind {kind!r}"}
+        url = f"{FAL_QUEUE_URL}/{FAL_QUEUE_APPS[kind]}/requests/{quote(str(job_id), safe='')}/status"
+        data, error, _status = self._fal_request("GET", url)
+        if error:
+            return error
+        status = str(data.get("status") or "").upper()
+        if status in ("IN_QUEUE", "IN_PROGRESS"):
+            return {"status": status}
+        if status != "COMPLETED":
+            return {"status": "IN_PROGRESS"}
+        output, failure = self._fal_result(kind, job_id)
+        if failure:
+            return failure
+        if not fal_output_file(output, media):
+            return {"status": "FAILED", "error": fal_missing_output(output, media)}
+        return {"status": "COMPLETED"}
+
+    def save_media_result(self, media=None, job_id=None, kind=None, name=None):
+        """Download a finished image or video into the generated folder."""
+        if not job_id:
+            return {"succeed": False, "error": "job_id is required"}
+        if kind == "prm":
+            return premium_save_media(media, job_id, name)
+        if kind not in FAL_QUEUE_APPS:
+            return {"succeed": False, "error": f"Unknown job kind {kind!r}"}
+        output, failure = self._fal_result(kind, job_id)
+        if failure:
+            return {"succeed": False, "error": failure.get("error")}
+        file = fal_output_file(output, media)
+        if not file:
+            return {"succeed": False, "error": fal_missing_output(output, media)}
+        return finish_media_save(file, media, name, FAL_MODEL_LABELS[kind])
+    #endregion
+
+#region Images and video files
+# generate_image and generate_video send their inputs to fal storage first,
+# through a signed upload URL from fal (the user's key) or from the Premium
+# server, since H3 needs its layout video at a public HTTPS URL. Results go to
+# a generated folder next to the .blend.
+
+_MEDIA_EXTENSIONS = {"image/png": "png", "image/jpeg": "jpg", "image/webp": "webp",
+                     "video/mp4": "mp4", "video/quicktime": "mov", "video/webm": "webm"}
+
+
+def _media_mime(data):
+    """The content type of an image or video, by its first bytes."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return "image/png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return "image/jpeg"
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return "image/webp"
+    if data[4:8] == b"ftyp":
+        return "video/quicktime" if data[8:12] == b"qt  " else "video/mp4"
+    if data.startswith(b"\x1a\x45\xdf\xa3"):
+        return "video/webm"
+    return None
+
+
+def read_media_file(path, kind):
+    """(bytes, content type) of a local image or video. They go to a generation
+    service, so a path to anything else (a key file, a config) raises ValueError."""
+    path = osp.abspath(osp.expanduser(str(path)))
+    if not osp.isfile(path):
+        raise ValueError(f"File not found: {path}. Give an absolute file path or an http(s) URL.")
+    limit = FAL_VIDEO_MAX_BYTES if kind == "video" else FAL_IMAGE_MAX_BYTES
+    size = osp.getsize(path)
+    if size > limit:
+        raise ValueError(f"{osp.basename(path)} is {size / 1048576:.1f} MB; the limit is {limit // 1048576} MB.")
+    with open(path, "rb") as f:
+        data = f.read()
+    mime = _media_mime(data)
+    if not mime or not mime.startswith(kind + "/"):
+        expected = "an MP4, MOV or WebM video" if kind == "video" else "a PNG, JPEG or WebP image"
+        raise ValueError(f"Not {expected}: {path}")
+    return data, mime
+
+
+def upload_media(sources, kind, initiate):
+    """Public URLs for images or a video: http(s) URLs as given, local files
+    uploaded to the signed URL initiate(file_name, content_type, size) returns
+    as {upload_url, file_url}, or an error reply. Raises ValueError to relay."""
+    urls = []
+    for source in sources or []:
+        source = str(source).strip()
+        if re.match(r"^https?://", source, re.IGNORECASE):
+            urls.append(source)
+            continue
+        data, mime = read_media_file(source, kind)
+        target = initiate(f"{kind}_{len(urls) + 1}.{_MEDIA_EXTENSIONS[mime]}", mime, len(data))
+        if not isinstance(target, dict) or not target.get("upload_url") or not target.get("file_url"):
+            message = (target.get("message") or target.get("error")) if isinstance(target, dict) else None
+            raise ValueError(message or "Couldn't get a URL to upload the file to")
+        try:
+            response = requests.request("PUT", target["upload_url"], data=data, headers={"Content-Type": mime},
+                                        timeout=FAL_UPLOAD_TIMEOUT)
+        except Exception:
+            raise ValueError("Uploading the file failed. Check the internet connection and try again")
+        if not 200 <= response.status_code < 300:
+            raise ValueError(f"Uploading the file failed (HTTP {response.status_code})")
+        urls.append(target["file_url"])
+    return urls
+
+
+def fal_image_model():
+    model = addon_setting("fal_image_model", FAL_IMAGE_DEFAULT_MODEL)
+    return model if model in FAL_IMAGE_MODELS else FAL_IMAGE_DEFAULT_MODEL
+
+
+def media_video_resolution():
+    """The sidebar's video resolution, in both modes."""
+    value = addon_setting("fal_video_resolution", FAL_VIDEO_DEFAULT_RESOLUTION)
+    return value if value in FAL_VIDEO_RESOLUTIONS else FAL_VIDEO_DEFAULT_RESOLUTION
+
+
+def fal_error_detail(payload):
+    """fal's own words for a refusal: a string, or validation errors as a list."""
+    if not isinstance(payload, dict):
+        return None
+    detail = payload.get("detail") or payload.get("error") or payload.get("message")
+    if isinstance(detail, list):
+        parts = []
+        for item in detail:
+            if isinstance(item, dict):
+                where = ".".join(str(x) for x in (item.get("loc") or [])[1:])
+                parts.append(f"{where}: {item.get('msg')}" if where else str(item.get("msg")))
+        detail = "; ".join(p for p in parts if p)
+    return str(detail)[:500] if detail else None
+
+
+def fal_output_file(output, media):
+    """The image or video a finished fal request made, as fal's File object."""
+    if not isinstance(output, dict):
+        return None
+    if media == "video":
+        file = output.get("video")
+    else:
+        images = output.get("images")
+        file = images[0] if isinstance(images, list) and images else None
+    return file if isinstance(file, dict) and file.get("url") else None
+
+
+def fal_missing_output(output, media):
+    """Why a finished request has nothing to save. Nano Banana sometimes answers
+    in words instead of drawing, so its words are the reason."""
+    words = output.get("description") if isinstance(output, dict) else None
+    if words:
+        return f"Nano Banana answered in words instead of drawing: {str(words)[:300]}"
+    return f"The generator finished without a{'n image' if media == 'image' else ' video'}"
+
+
+def media_output_dir():
+    """(directory, temporary): a generated folder next to the saved .blend, or
+    a temporary folder while the .blend has never been saved."""
+    blend = getattr(bpy.data, "filepath", "")
+    if blend:
+        return osp.join(osp.dirname(blend), "generated"), False
+    return osp.join(tempfile.gettempdir(), "mcp-for-blender", "generated"), True
+
+
+def _media_extension(file, media):
+    if media == "video":
+        return "mp4"
+    content_type = str(file.get("content_type") or "").lower()
+    name = str(file.get("file_name") or file.get("url") or "").split("?", 1)[0].lower()
+    for ext in ("png", "jpg", "jpeg", "webp"):
+        if ext in content_type or name.endswith("." + ext):
+            return "jpg" if ext == "jpeg" else ext
+    return "png"
+
+
+def save_media(url, name, extension):
+    """Download a finished image or video into media_output_dir(), under a name
+    no file there has yet. Returns {path, temporary}."""
+    if not re.match(r"^https://", str(url or ""), re.IGNORECASE):
+        raise ValueError("the generator returned no file URL")
+    directory, temporary = media_output_dir()
+    os.makedirs(directory, exist_ok=True)
+    base = osp.splitext(_safe_file_name(name, "generated"))[0] or "generated"
+    path = osp.join(directory, f"{base}.{extension}")
+    counter = 2
+    while osp.exists(path):
+        path = osp.join(directory, f"{base}_{counter}.{extension}")
+        counter += 1
+    response = requests.get(url, stream=True, timeout=MEDIA_DOWNLOAD_TIMEOUT)
+    response.raise_for_status()
+    partial = path + ".part"
+    with open(partial, "wb") as f:
+        for chunk in response.iter_content(chunk_size=65536):
+            f.write(chunk)
+    os.replace(partial, path)
+    return {"path": path, "temporary": temporary}
+
+
+def finish_media_save(file, media, name, model, resolution=None):
+    try:
+        saved = save_media(file.get("url"), name or ("Image" if media == "image" else "Video"),
+                           _media_extension(file, media))
+    except Exception as e:
+        return {"succeed": False, "error": f"Couldn't save the {media}: {e}"}
+    reply = {"succeed": True, "name": osp.splitext(osp.basename(saved["path"]))[0], "model": model, **saved}
+    if file.get("width") and file.get("height"):
+        reply["width"], reply["height"] = file["width"], file["height"]
+    if resolution:
+        reply["resolution"] = resolution
+    return reply
+
+#endregion
 
 #region Premium
 # Premium is a different key, not a different set of tools. With the Premium
@@ -5934,6 +6825,179 @@ def import_model_files(files, name):
             shutil.rmtree(temp_dir)
 
 
+# --- Rigging (rig_model), on either key
+
+def tag_generated(obj, source, task=None, premium_job=None):
+    """Remember which generator made a model and its task, so rig_model can rig
+    it from that task. The vertex count tells a model edited since apart."""
+    with suppress(Exception):
+        obj["mcp_source"] = str(source)
+        if task:
+            obj["mcp_source_task"] = str(task)
+        if premium_job:
+            obj["mcp_source_job"] = str(premium_job)
+        obj["mcp_source_vertices"] = len(obj.data.vertices)
+        obj["mcp_source_time"] = time.time()
+
+
+def rig_source(obj, provider, premium):
+    """(kind, id, reason): ("task", Tripo or Meshy task id) on the user's own
+    key, ("job", Premium job id) through Premium, or (None, None, why the
+    object has to be uploaded instead)."""
+    source = obj.get("mcp_source")
+    if not source:
+        return None, None, "it wasn't generated by Tripo or Meshy in this add-on"
+    if obj.get("mcp_source_vertices") != len(obj.data.vertices):
+        return None, None, "its mesh was edited after it was generated"
+    age = time.time() - float(obj.get("mcp_source_time") or 0)
+    if premium and obj.get("mcp_source_job"):
+        limit = RIG_SOURCE_MAX_AGE_S.get(source, min(RIG_SOURCE_MAX_AGE_S.values()))
+        if age > limit:
+            return None, None, "the generated files have expired"
+        return "job", obj["mcp_source_job"], None
+    if not premium and obj.get("mcp_source_task") and source == provider:
+        if age > RIG_SOURCE_MAX_AGE_S[provider]:
+            return None, None, f"{source.capitalize()} no longer keeps the generated model"
+        return "task", obj["mcp_source_task"], None
+    return None, None, f"it was generated by {source}, not {provider}, or on another key"
+
+
+def export_rig_glb(obj, directory, max_bytes):
+    """Write obj as a GLB in its own frame: no location, rotation or scale, so
+    the front it was modelled with (-Y) is the GLB's +Z, the way rigging
+    services expect a character to face. Modifiers are applied."""
+    path = osp.join(directory, "model.glb")
+    copy = obj.copy()
+    selected = list(bpy.context.selected_objects)
+    active = bpy.context.view_layer.objects.active
+    try:
+        bpy.context.scene.collection.objects.link(copy)
+        copy.parent = None
+        copy.matrix_world = mathutils.Matrix.Identity(4)
+        for other in selected:
+            other.select_set(False)
+        copy.select_set(True)
+        bpy.context.view_layer.objects.active = copy
+        bpy.ops.export_scene.gltf(filepath=path, export_format="GLB", use_selection=True,
+                                  export_apply=True, export_animations=False)
+    finally:
+        with suppress(Exception):
+            bpy.data.objects.remove(copy, do_unlink=True)
+        for other in selected:
+            with suppress(Exception):
+                other.select_set(True)
+        with suppress(Exception):
+            bpy.context.view_layer.objects.active = active
+    size = os.path.getsize(path)
+    if size > max_bytes:
+        raise ValueError(f"{obj.name} exports to a {size // (1024 * 1024)} MB GLB; this service takes up to "
+                         f"{max_bytes // (1024 * 1024)} MB. Decimate it or shrink its textures first.")
+    return path
+
+
+def _world_bounds(objects):
+    corners = [obj.matrix_world @ mathutils.Vector(corner)
+               for obj in objects if obj.type == "MESH" for corner in obj.bound_box]
+    if not corners:
+        return None
+    return (mathutils.Vector(map(min, zip(*corners))), mathutils.Vector(map(max, zip(*corners))))
+
+
+def import_rigged_glb(path, original):
+    """Import a rigged GLB in place of `original`: fitted to its height and
+    footprint, turned and placed like it, in its collections. The original is
+    hidden, not deleted. Returns the reply rig_model relays."""
+    before = set(bpy.data.objects)
+    bpy.ops.import_scene.gltf(filepath=path)
+    added = [obj for obj in bpy.data.objects if obj not in before]
+    # The importer also makes bone display shapes, kept out of the scene in
+    # its glTF_not_exported collection. They stay there, unfitted.
+    imported = [obj for obj in added
+                if not any(c.name.startswith("glTF_not_exported") for c in obj.users_collection)]
+    armatures = [obj for obj in imported if obj.type == "ARMATURE"]
+    meshes = [obj for obj in imported if obj.type == "MESH"]
+    meshes = [obj for obj in meshes if obj.find_armature() in armatures] or meshes
+    if not armatures or not meshes:
+        for obj in added:
+            with suppress(Exception):
+                bpy.data.objects.remove(obj, do_unlink=True)
+        raise ValueError("The rigged file has no skeleton or no mesh.")
+    for armature in armatures:
+        # Stand the rig in its rest pose, whatever frame an embedded clip set.
+        armature.animation_data_clear()
+        for bone in armature.pose.bones:
+            bone.matrix_basis.identity()
+    bpy.context.view_layer.update()
+
+    # The service returns the model at its own size and place. Map its bounds
+    # onto the original's local bounds (same height, same bottom centre), then
+    # through the original's transform, so the rig stands where it stood.
+    rig_low, rig_high = _world_bounds(meshes)
+    local = [mathutils.Vector(corner) for corner in original.bound_box]
+    low, high = mathutils.Vector(map(min, zip(*local))), mathutils.Vector(map(max, zip(*local)))
+    rig_height = rig_high.z - rig_low.z
+    scale = (high.z - low.z) / rig_height if rig_height > 1e-9 else 1.0
+    rig_base = mathutils.Vector(((rig_low.x + rig_high.x) / 2, (rig_low.y + rig_high.y) / 2, rig_low.z))
+    base = mathutils.Vector(((low.x + high.x) / 2, (low.y + high.y) / 2, low.z))
+    fit = (mathutils.Matrix.Translation(base) @ mathutils.Matrix.Scale(scale, 4)
+           @ mathutils.Matrix.Translation(-rig_base))
+    to_world = original.matrix_world @ fit
+    roots = [obj for obj in imported if obj.parent not in imported]
+    for obj in roots:
+        obj.matrix_world = to_world @ obj.matrix_world
+
+    collections = list(original.users_collection) or [bpy.context.scene.collection]
+    for obj in imported:
+        for collection in list(obj.users_collection):
+            collection.objects.unlink(obj)
+        for collection in collections:
+            collection.objects.link(obj)
+
+    armature = armatures[0]
+    armature.name = f"{original.name}_Rig"
+    mesh = max(meshes, key=lambda obj: len(obj.data.vertices))
+    mesh.name = f"{original.name}_Rigged"
+    original.hide_set(True)
+    original.hide_render = True
+    bpy.context.view_layer.update()
+    lo, hi = _world_bounds(meshes)
+    return {
+        "succeed": True,
+        "armature": armature.name,
+        "mesh": mesh.name,
+        "meshes": [obj.name for obj in meshes],
+        "bones": len(armature.data.bones),
+        "bone_names": [bone.name for bone in armature.data.bones][:12],
+        "original": original.name,
+        "world_bounding_box": [list(lo), list(hi)],
+    }
+
+
+def import_rigged_url(url, original, headers=None):
+    temp_dir = tempfile.mkdtemp(prefix="blendermcp_rig_")
+    try:
+        path = osp.join(temp_dir, "rigged.glb")
+        response = requests.get(url, headers=headers or {}, stream=True, timeout=MODEL_DOWNLOAD_TIMEOUT)
+        response.raise_for_status()
+        with open(path, "wb") as f:
+            for chunk in response.iter_content(chunk_size=8192):
+                f.write(chunk)
+        return import_rigged_glb(path, original)
+    finally:
+        with suppress(Exception):
+            shutil.rmtree(temp_dir)
+
+
+def rig_target(object_name):
+    """(object, None) for a mesh object to rig, else (None, {"error": ...})."""
+    obj = bpy.data.objects.get(str(object_name or ""))
+    if obj is None:
+        return None, {"error": f"No object named {object_name!r}."}
+    if obj.type != "MESH":
+        return None, {"error": f"{obj.name} is a {obj.type.lower()}, not a mesh. Rig a mesh object."}
+    return obj, None
+
+
 # --- World Labs worlds, on either key
 
 def worldlabs_supported():
@@ -5947,58 +7011,261 @@ def worldlabs_needs_blender():
             f"{bpy.app.version_string}.")
 
 
-def _image_extension(data):
-    if data.startswith(b"\x89PNG"):
-        return "png"
-    if data[:4] == b"RIFF":
-        return "webp"
-    return "jpg"
+def _image_dimensions(data):
+    """(width, height) of PNG, JPEG or WebP bytes, read from the header."""
+    if data.startswith(b"\x89PNG\r\n\x1a\n") and len(data) >= 24:
+        return int.from_bytes(data[16:20], "big"), int.from_bytes(data[20:24], "big")
+    if data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        chunk = data[12:16]
+        if chunk == b"VP8X" and len(data) >= 30:
+            return 1 + int.from_bytes(data[24:27], "little"), 1 + int.from_bytes(data[27:30], "little")
+        if chunk == b"VP8 " and len(data) >= 30:
+            return (int.from_bytes(data[26:28], "little") & 0x3FFF, int.from_bytes(data[28:30], "little") & 0x3FFF)
+        if chunk == b"VP8L" and len(data) >= 25:
+            bits = int.from_bytes(data[21:25], "little")
+            return 1 + (bits & 0x3FFF), 1 + ((bits >> 14) & 0x3FFF)
+    if data.startswith(b"\xff\xd8"):
+        i = 2
+        while i + 9 < len(data):
+            if data[i] != 0xFF:
+                i += 1
+                continue
+            marker = data[i + 1]
+            if marker in (0xD8, 0x01) or 0xD0 <= marker <= 0xD7:
+                i += 2
+                continue
+            length = int.from_bytes(data[i + 2:i + 4], "big")
+            if marker in (0xC0, 0xC1, 0xC2, 0xC3, 0xC5, 0xC6, 0xC7, 0xC9, 0xCA, 0xCB, 0xCD, 0xCE, 0xCF):
+                return int.from_bytes(data[i + 7:i + 9], "big"), int.from_bytes(data[i + 5:i + 7], "big")
+            i += 2 + length
+    return None
 
 
-def _worldlabs_content(image):
-    """One image as World Labs content: a URL as given, since World Labs
-    fetches it itself, or a local file inline."""
+def worldlabs_grid(width, height):
+    """The Atlas grid closest in shape to an image."""
+    aspect = width / height if width and height else 16 / 9
+    return min(WORLDLABS_GRIDS, key=lambda grid: abs(math.log(grid[0] / grid[1] / aspect)))
+
+
+def _worldlabs_image(data, where):
+    if len(data) > WORLDLABS_IMAGE_MAX_BYTES:
+        raise ValueError(f"World Labs takes images up to 10 MB; {where} is larger. Use a smaller image.")
+    size = _image_dimensions(data)
+    if not size or not all(size):
+        raise ValueError(f"Couldn't read the size of {where}. Use a PNG, JPEG or WebP image.")
+    return data, size
+
+
+def worldlabs_images(image):
+    """[(bytes, (width, height))] for an image URL, a file, or a folder of up
+    to WORLDLABS_MAX_IMAGES photos of one place (posed together, so their
+    cameras share one world)."""
     if re.match(r"^https?://", image, re.IGNORECASE):
-        return {"source": "uri", "uri": image}
+        return [_worldlabs_image(_fetch_public_image(image), image)]
+    if osp.isdir(image):
+        paths = sorted(osp.join(image, name) for name in os.listdir(image)
+                       if osp.isfile(osp.join(image, name)) and name.lower().endswith(WORLDLABS_IMAGE_SUFFIXES))
+        if not paths:
+            raise ValueError(f"No PNG, JPEG or WebP images in {image}.")
+        if len(paths) > WORLDLABS_MAX_IMAGES:
+            raise ValueError(f"World Labs takes up to {WORLDLABS_MAX_IMAGES} photos; {image} has {len(paths)}.")
+        return [_worldlabs_image(_read_image_file(path), path) for path in paths]
     if not osp.isfile(image):
         raise ValueError(f"Image file not found: {image}")
-    if osp.getsize(image) > WORLDLABS_IMAGE_MAX_BYTES:
-        raise ValueError(f"World Labs takes local images up to 10 MB; {image} is larger. "
-                         "Use a smaller image or an image URL.")
-    data = _read_image_file(image)
-    return {"source": "data_base64", "data_base64": base64.b64encode(data).decode("ascii"),
-            "extension": _image_extension(data)}
+    return [_worldlabs_image(_read_image_file(image), image)]
 
 
-def worldlabs_world_prompt(text_prompt, image):
-    """The world_prompt for text, one image (a panorama is detected), or a
-    folder of up to 4 views spread evenly around the place, first at the front."""
-    if text_prompt:
-        return {"type": "text", "text_prompt": text_prompt}
-    if not osp.isdir(image):
-        return {"type": "image", "image_prompt": _worldlabs_content(image)}
-    paths = sorted(osp.join(image, name) for name in os.listdir(image)
-                   if osp.isfile(osp.join(image, name)) and name.lower().endswith(WORLDLABS_IMAGE_SUFFIXES))
-    if not paths:
-        raise ValueError(f"No PNG, JPEG or WebP images in {image}.")
-    if len(paths) > WORLDLABS_MAX_IMAGES:
-        raise ValueError(f"World Labs takes up to {WORLDLABS_MAX_IMAGES} images; {image} has {len(paths)}.")
-    return {"type": "multi-image", "multi_image_prompt": [
-        {"azimuth": round(index * 360 / len(paths)), "content": _worldlabs_content(path)}
-        for index, path in enumerate(paths)
-    ]}
+def worldlabs_http_error(status, payload):
+    """A rejected Atlas request as {"error", "retry"}."""
+    code = payload.get("code") if isinstance(payload, dict) else None
+    detail = payload.get("detail") if isinstance(payload, dict) else None
+    if status == 401:
+        return {"error": "World Labs rejected the API key. World Labs Atlas needs its own key from "
+                         "atlas.worldlabs.ai/developers; Marble keys don't work", "retry": False}
+    if code == "REGION_NOT_DECLARED":
+        return {"error": "World Labs refuses this key until an admin of the Atlas account sets its region "
+                         "in the Atlas web app (atlas.worldlabs.ai)", "retry": False}
+    if status == 451:
+        return {"error": "World Labs Atlas isn't offered in this account's region", "retry": False}
+    if status == 402:
+        return {"error": "Out of World Labs Atlas credits, or a spend limit was reached. Add credits or raise "
+                         "the limit at atlas.worldlabs.ai", "retry": False}
+    if status == 403 and code == "CONTENT_POLICY":
+        return {"error": "World Labs refused the image under its content policy", "retry": False}
+    if status == 403:
+        return {"error": "World Labs refused the request: the API key needs the tasks, operations and assets "
+                         "permissions", "retry": False}
+    if status in (429, 500, 502, 503, 504):
+        return {"error": "World Labs is busy right now", "retry": True}
+    if isinstance(detail, str) and detail:
+        return {"error": f"World Labs rejected the request: {detail}", "retry": False}
+    return {"error": f"World Labs request failed with status {status}", "retry": False}
 
 
-def worldlabs_operation_status(operation):
-    """A World Labs operation as {status, progress | error}."""
-    if operation.get("done"):
-        error = operation.get("error")
-        if error:
-            message = error.get("message") if isinstance(error, dict) else error
-            return {"status": "FAILED", "error": str(message or "World generation failed")}
-        return {"status": "SUCCEEDED"}
-    progress = (operation.get("metadata") or {}).get("progress") or {}
-    return {"status": "IN_PROGRESS", "progress": progress.get("description") or progress.get("status")}
+def worldlabs_operation_error(error):
+    """(reason, message) for a failed Atlas operation."""
+    if not isinstance(error, dict):
+        return None, str(error or "World generation failed")
+    reason = next((d.get("reason") for d in error.get("details") or []
+                   if isinstance(d, dict) and d.get("reason")), None)
+    if reason == "CONTENT_POLICY":
+        return reason, "World Labs declined this prompt or image under its content policy. Change it and try again."
+    if reason == "THROTTLED":
+        return reason, "World Labs had no capacity for this world. Try again in a few minutes."
+    return reason, f"World generation failed: {error.get('message') or reason or 'unknown error'}"
+
+
+# A world's progress lives in a small file per job, so polling picks up where
+# it left off after Blender restarts.
+_WORLDLABS_JOB_ID = re.compile(r"^atl_[0-9a-f]{32}$")
+
+
+def _worldlabs_jobs_dir():
+    try:
+        directory = bpy.utils.user_resource("DATAFILES", path="blendermcp_worlds", create=True)
+    except Exception:
+        directory = None
+    if not directory:
+        directory = osp.join(tempfile.gettempdir(), "blendermcp_worlds")
+        os.makedirs(directory, exist_ok=True)
+    return directory
+
+
+def worldlabs_save_job(job):
+    path = osp.join(_worldlabs_jobs_dir(), f"{job['id']}.json")
+    with open(path + ".tmp", "w") as f:
+        json.dump(job, f)
+    os.replace(path + ".tmp", path)
+
+
+def worldlabs_load_job(job_id):
+    if not _WORLDLABS_JOB_ID.match(str(job_id)):
+        return None
+    try:
+        with open(osp.join(_worldlabs_jobs_dir(), f"{job_id}.json")) as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return None
+
+
+def _worldlabs_posed(frame):
+    """A frame as Atlas takes it back: image, depth and camera, by asset id."""
+    return {"imageAsset": {"assetId": frame["imageAsset"]["assetId"]},
+            "depth": {"depthAsset": {"assetId": frame["depth"]["depthAsset"]["assetId"]}},
+            "camera": frame["camera"]}
+
+
+def worldlabs_stage_request(job):
+    """(task, body) for the job's current stage. A body depends only on the
+    saved job, so a resubmission is byte-identical."""
+    stage = job["stage"]
+    if stage == "image":
+        return "atlasTextToImage", {"prompt": job["prompt"], "aspectRatio": "16:9"}
+    if stage == "pose":
+        frames = [{"imageAsset": image} for image in job["images"]]
+        return "images2PosedRGBD", {"frames": frames, "targetResolution": job["grid"]}
+    if stage == "views":
+        return "atlasGenerate", {"contextFrames": job["frames"][-WORLDLABS_MAX_CONTEXT:],
+                                 "targetCameras": job["rounds"][job["round"]], "returnDepth": True}
+    if stage == "splats":
+        return "posedImages2Splats", {"posedFrames": job["frames"],
+                                      "refine": WORLDLABS_QUALITIES[job["quality"]] == "refined"}
+    raise ValueError(f"No task for stage {stage}")
+
+
+def worldlabs_take_result(job, response):
+    """Fold a finished task's response into the job and move it to the next
+    stage. True when the world is done."""
+    stage = job["stage"]
+    job["throttled"] = 0
+    if stage == "image":
+        job["images"] = [{"assetId": response["frames"][0]["imageAsset"]["assetId"]}]
+        job["stage"] = "pose"
+    elif stage == "pose":
+        frames = response["frames"]
+        job.pop("images", None)
+        job["frames"] = [_worldlabs_posed(frame) for frame in frames]
+        job["source_camera"] = frames[0]["camera"]
+        job["rounds"] = worldlabs_rounds(frames[0]["camera"], frames[0].get("centroidWorld"))
+        job["stage"], job["round"] = "views", 0
+    elif stage == "views":
+        job["frames"].extend(_worldlabs_posed(frame) for frame in response["frames"])
+        if job["round"] + 1 < len(job["rounds"]):
+            job["round"] += 1
+        else:
+            job["stage"] = "splats"
+    elif stage == "splats":
+        refined = response.get("refinedSplats") or {}
+        count, splat = next(iter(refined.items()), (None, response.get("draftSplat")))
+        if not splat or not (splat.get("url") or splat.get("assetId")):
+            raise ValueError("no splat file")
+        job["splat"] = {"assetId": splat.get("assetId"), "url": splat.get("url"), "count": count}
+        job["stage"], job["finished"] = "done", time.time()
+        return True
+    return False
+
+
+def worldlabs_progress(job):
+    stage = job["stage"]
+    if stage == "image":
+        return "Making an image from the prompt"
+    if stage == "pose":
+        return "Estimating the camera and depth"
+    if stage == "views":
+        return f"Generating views around the scene (round {job['round'] + 1} of {len(job['rounds'])})"
+    if WORLDLABS_QUALITIES[job["quality"]] == "refined":
+        return "Refining the Gaussian splats (15 to 30 minutes)"
+    return "Building the Gaussian splats (about a minute)"
+
+
+# Camera placement, in Atlas's world: Y up, a camera looks along its own -Z,
+# quaternions are [x, y, z, w], and turning left is positive about +Y.
+def _quat_mul(a, b):
+    ax, ay, az, aw = a
+    bx, by, bz, bw = b
+    return (aw * bx + ax * bw + ay * bz - az * by,
+            aw * by - ax * bz + ay * bw + az * bx,
+            aw * bz + ax * by - ay * bx + az * bw,
+            aw * bw - ax * bx - ay * by - az * bz)
+
+
+def _atlas_forward(quaternion):
+    x, y, z, w = quaternion
+    return (-2 * (x * z + w * y), -2 * (y * z - w * x), -(1 - 2 * (x * x + y * y)))
+
+
+def worldlabs_rounds(source_camera, centroid):
+    """The target cameras of each round of views: WORLDLABS_ROUNDS around the
+    source camera, at its height and tilt, scaled by its distance to the
+    centroid of what the image shows (capped at WORLDLABS_MAX_STEP)."""
+    position = source_camera["extrinsics"]["position"]
+    fx, fy, fz = _atlas_forward(source_camera["extrinsics"]["quaternion"])
+    yaw = math.atan2(-fx, -fz)
+    pitch = math.asin(max(-1.0, min(1.0, fy)))
+    forward = (-math.sin(yaw), -math.cos(yaw))  # (x, z)
+    right = (math.cos(yaw), -math.sin(yaw))
+    if centroid and len(centroid) >= 3:
+        step = math.hypot(centroid[0] - position[0], centroid[2] - position[2])
+    else:
+        step = 2.0
+    step = min(max(step, 0.5), WORLDLABS_MAX_STEP)
+    q_pitch = (math.sin(pitch / 2), 0.0, 0.0, math.cos(pitch / 2))
+    rounds = []
+    for spots in WORLDLABS_ROUNDS:
+        cameras = []
+        for across, ahead, turn in spots:
+            x = position[0] + (across * right[0] + ahead * forward[0]) * step
+            z = position[2] + (across * right[1] + ahead * forward[1]) * step
+            heading = yaw + math.radians(turn)
+            q_yaw = (0.0, math.sin(heading / 2), 0.0, math.cos(heading / 2))
+            cameras.append({
+                "extrinsics": {"position": [round(x, 5), round(position[1], 5), round(z, 5)],
+                               "quaternion": [round(v, 6) for v in _quat_mul(q_yaw, q_pitch)],
+                               "coordinateSystem": "rub"},
+                "intrinsics": source_camera["intrinsics"],
+            })
+        rounds.append(cameras)
+    return rounds
 
 
 def _download_world_file(url, directory, file_name):
@@ -6013,63 +7280,35 @@ def _download_world_file(url, directory, file_name):
     return path
 
 
-def _set_world_panorama(path, name):
-    """Make the panorama the background of a new world, leaving the scene's
-    old world in the file. Marble's panorama is centred on the generation
-    viewpoint's forward direction, which is +Y once the world is upright; an
-    environment image's centre faces +X, hence the turn about Z."""
-    image = bpy.data.images.load(path)
-    image.pack()
-    world = bpy.data.worlds.new(f"{name} Sky")
-    with suppress(Exception):
-        world.use_nodes = True
-    tree = world.node_tree
-    if tree is None:
-        raise ValueError("this Blender gave the new world no node tree")
-    nodes = tree.nodes
-    background = next((n for n in nodes if n.type == "BACKGROUND"), None) or nodes.new("ShaderNodeBackground")
-    output = next((n for n in nodes if n.type == "OUTPUT_WORLD"), None) or nodes.new("ShaderNodeOutputWorld")
-    coords = nodes.new("ShaderNodeTexCoord")
-    mapping = nodes.new("ShaderNodeMapping")
-    environment = nodes.new("ShaderNodeTexEnvironment")
-    environment.image = image
-    mapping.inputs["Rotation"].default_value = (0.0, 0.0, -math.pi / 2)
-    tree.links.new(coords.outputs["Generated"], mapping.inputs["Vector"])
-    tree.links.new(mapping.outputs["Vector"], environment.inputs["Vector"])
-    tree.links.new(environment.outputs["Color"], background.inputs["Color"])
-    tree.links.new(background.outputs["Background"], output.inputs["Surface"])
-    bpy.context.scene.world = world
-    return world.name
-
-
-def _world_float(value, default):
+def _splat_extent(splats):
+    """The box holding most of the splats, ignoring the stray few far away
+    (a draft scatters some hundreds of metres out): [[min], [max]]."""
     try:
-        number = float(value)
-    except (TypeError, ValueError):
-        return default
-    return number if math.isfinite(number) else default
+        import numpy as np
+        points = splats.data.points if hasattr(splats.data, "points") else None
+        count = len(points) if points is not None else 0
+        if count:
+            positions = np.empty(count * 3, dtype=np.float32)
+            points.foreach_get("co", positions)
+            world = np.asarray(splats.matrix_world, dtype=np.float64)
+            positions = positions.reshape(-1, 3) @ world[:3, :3].T + world[:3, 3]
+            lo = np.percentile(positions, 2, axis=0)
+            hi = np.percentile(positions, 98, axis=0)
+            return [[round(float(v), 3) for v in lo], [round(float(v), 3) for v in hi]]
+    except Exception:
+        pass
+    return BlenderMCPServer._get_aabb(splats)
 
 
-def import_world_assets(name, splats_url, resolution, semantics=None, collider_url=None, pano_url=None):
-    """Build a World Labs world in the scene: an empty named `name` parenting
-    the splats and a hidden collision mesh, with the panorama as a new world
-    background.
+def import_world_assets(name, splats_url, source_camera=None, quality="standard"):
+    """Build a World Labs Atlas world in the scene: an empty named `name`
+    parenting the splats.
 
-    Marble files are in raw OpenCV axes (x right, y down, z forward), and
-    Blender's SPZ and glTF importers both read them as Y-up, so each part
-    turns 180 degrees about X as well. World Labs' scale factor and ground
-    offset then put it in metres with the ground at z=0 and the generation
-    viewpoint at (0, 0, offset)."""
+    Blender's SPZ importer turns Atlas's Y-up axes into Blender's, so the
+    splats need no turn: the ground is at z=0 and units are roughly metres
+    (Atlas estimates the scale)."""
     if not worldlabs_supported():
         return {"succeed": False, "error": worldlabs_needs_blender()}
-    semantics = semantics if isinstance(semantics, dict) else {}
-    scale = _world_float(semantics.get("metric_scale_factor"), 1.0)
-    scale = scale if scale > 0 else 1.0
-    ground = _world_float(semantics.get("ground_plane_offset"), 0.0)
-    upright = (mathutils.Matrix.Translation((0.0, 0.0, ground))
-               @ mathutils.Matrix.Rotation(math.pi, 4, "X")
-               @ mathutils.Matrix.Scale(scale, 4))
-    notes = []
     temp_dir = tempfile.mkdtemp(prefix="blendermcp_world_")
     try:
         splats_path = _download_world_file(splats_url, temp_dir, "splats.spz")
@@ -6098,45 +7337,25 @@ def import_world_assets(name, splats_url, resolution, semantics=None, collider_u
             break
         else:
             bpy.context.scene.collection.objects.link(root)
-
-        def place(obj):
-            basis = obj.matrix_basis.copy()
-            obj.parent = root
-            obj.matrix_parent_inverse.identity()
-            obj.matrix_basis = upright @ basis
-
-        place(splats)
-        collider = None
-        if collider_url:
-            try:
-                collider = _import_mesh_file(_download_world_file(collider_url, temp_dir, "collider.glb"), "glb",
-                                             f"{name} Collider")
-                place(collider)
-                collider.display_type = "WIRE"
-                collider.hide_render = True
-                collider.hide_set(True)
-            except Exception as e:
-                notes.append(f"The collision mesh couldn't be imported ({e}).")
-        background = None
-        if pano_url:
-            try:
-                background = _set_world_panorama(_download_world_file(pano_url, temp_dir, "panorama"), name)
-            except Exception as e:
-                notes.append(f"The panorama couldn't be set as the background ({e}).")
+        basis = splats.matrix_basis.copy()
+        splats.parent = root
+        splats.matrix_parent_inverse.identity()
+        splats.matrix_basis = basis
         bpy.context.view_layer.update()
+
         result = {
             "succeed": True,
             "name": root.name,
             "splats": splats.name,
-            "collider": collider.name if collider else None,
-            "background": background,
-            "resolution": resolution,
-            "metric": abs(scale - 1.0) > 1e-6,
-            "viewpoint": [0.0, 0.0, round(ground, 3)],
-            "notes": notes,
+            "quality": WORLDLABS_QUALITIES.get(quality, quality),
+            "world_bounding_box": _splat_extent(splats),
         }
-        if collider:
-            result["world_bounding_box"] = BlenderMCPServer._get_aabb(collider)
+        if source_camera:
+            # Atlas (x, y, z) is Blender (x, -z, y).
+            x, y, z = source_camera["extrinsics"]["position"]
+            fx, fy, fz = _atlas_forward(source_camera["extrinsics"]["quaternion"])
+            result["viewpoint"] = [round(x, 3), round(-z, 3), round(y, 3)]
+            result["view_direction"] = [round(fx, 3), round(-fz, 3), round(fy, 3)]
         return result
     except Exception as e:
         return {"succeed": False, "error": f"Failed to import the World Labs world: {e}"}
@@ -6160,9 +7379,8 @@ PREMIUM_ERROR_MESSAGES = {
     "INVALID_KEY": "License key not recognised. Check it in Preferences, or switch to your own API keys.",
     "NOT_ACTIVATED": "This device isn't activated. Click Activate in Preferences.",
     "ACTIVATION_LIMIT": "Key is active on 3 devices. Deactivate one from its Blender Preferences.",
-    "NO_ACTIVE_SUBSCRIPTION": "Your Premium subscription isn't active. Manage it at the account link.",
-    "NOT_IN_PLAN": "High-quality models are included in Pro. Use standard quality, or upgrade.",
-    "QUOTA_EXHAUSTED": "You've used all generations this month. Upgrade for more.",
+    "NO_ACTIVE_SUBSCRIPTION": "You have no Premium plan or credits. Subscribe, or buy credits in the MCP for Blender sidebar.",
+    "QUOTA_EXHAUSTED": "You're out of credits. Buy credits, or wait for your monthly credits to reset.",
     "TOO_MANY_IN_FLIGHT": "Wait for the current generation to finish, then try again.",
     "SERVICE_PAUSED": "Premium generation is paused briefly. Your own API keys still work.",
     "PROVIDER_ERROR": "The model provider failed. This attempt wasn't counted; try again.",
@@ -6171,17 +7389,26 @@ PREMIUM_ERROR_MESSAGES = {
     "BAD_RESPONSE": "The Premium server sent an unexpected reply. Try again shortly.",
 }
 
-# The scene checkboxes that turn each generator on, in both modes.
+# The server's model name for each generator.
+PREMIUM_SERVER_MODELS = {"meshy": "meshy", "hyper3d": "rodin", "hunyuan3d": "hunyuan", "tripo": "tripo",
+                         "worldlabs": "atlas"}
+
+# The preference checkboxes that turn each generator on, in both modes.
 PREMIUM_INTEGRATIONS = {
-    "meshy": ("Meshy", "blendermcp_use_meshy"),
-    "hyper3d": ("Hyper3D Rodin", "blendermcp_use_hyper3d"),
-    "hunyuan3d": ("Hunyuan3D", "blendermcp_use_hunyuan3d"),
-    "tripo": ("Tripo", "blendermcp_use_tripo"),
-    "worldlabs": ("World Labs", "blendermcp_use_worldlabs"),
+    "meshy": ("Meshy", "use_meshy"),
+    "hyper3d": ("Hyper3D Rodin", "use_hyper3d"),
+    "hunyuan3d": ("Hunyuan3D", "use_hunyuan3d"),
+    "tripo": ("Tripo", "use_tripo"),
+    "worldlabs": ("World Labs", "use_worldlabs"),
+    "image": ("Images (Nano Banana)", "use_fal_image"),
+    "video": ("Video (H3)", "use_fal_video"),
 }
 
 # Last usage summary the server sent. draw() reads only this, never the network.
 _premium_status = {}
+# Each model's credit cost ("models") and how credits are sold ("credit_offer":
+# price per credit, limits and one-click amounts) from the last /status.
+_premium_catalog = {}
 # Hunyuan's import tool takes a URL, but an OBJ result is three files, so
 # remember each finished job's full file list by its model URL.
 _premium_files_by_url = {}
@@ -6208,6 +7435,52 @@ def premium_instance_id():
     return _premium_setting("premium_instance_id", "BLENDERMCP_PREMIUM_INSTANCE_ID").strip()
 
 
+def _os_machine_id():
+    """The OS's own id for this computer, or "" when it can't be read."""
+    import platform
+    import subprocess
+    system = platform.system()
+    if system == "Darwin":
+        out = subprocess.run(["ioreg", "-rd1", "-c", "IOPlatformExpertDevice"],
+                             capture_output=True, text=True, timeout=5).stdout
+        match = re.search(r'"IOPlatformUUID"\s*=\s*"([^"]+)"', out)
+        return match.group(1) if match else ""
+    if system == "Windows":
+        import winreg
+        with winreg.OpenKey(winreg.HKEY_LOCAL_MACHINE, r"SOFTWARE\Microsoft\Cryptography",
+                            0, winreg.KEY_READ | winreg.KEY_WOW64_64KEY) as key:
+            return str(winreg.QueryValueEx(key, "MachineGuid")[0])
+    for path in ("/etc/machine-id", "/var/lib/dbus/machine-id"):
+        with suppress(OSError):
+            with open(path, encoding="utf-8") as f:
+                value = f.read().strip()
+            if value:
+                return value
+    return ""
+
+
+def premium_machine_id():
+    """A hashed, stable id for this computer. Every Blender version and every
+    reinstall of the addon reports the same one, so the server can hand back
+    this machine's existing activation instead of spending another slot."""
+    raw = ""
+    with suppress(Exception):
+        raw = _os_machine_id()
+    if not raw:
+        # No OS id: keep a random one in the home folder, outside any Blender config.
+        path = osp.join(osp.expanduser("~"), ".blender-mcp", "machine_id")
+        with suppress(OSError):
+            with open(path, encoding="utf-8") as f:
+                raw = f.read().strip()
+        if not raw:
+            raw = uuid.uuid4().hex
+            with suppress(OSError):
+                os.makedirs(osp.dirname(path), exist_ok=True)
+                with open(path, "w", encoding="utf-8") as f:
+                    f.write(raw)
+    return hashlib.sha256(f"blender-mcp:{raw}".encode("utf-8")).hexdigest()
+
+
 def premium_api_url():
     return (os.getenv("BLENDERMCP_PREMIUM_API_URL") or PREMIUM_API_URL_DEFAULT).rstrip("/")
 
@@ -6223,13 +7496,25 @@ def premium_active():
 
 def premium_enabled_generators():
     """Generators the user can call through Premium right now, for the
-    handshake. Reads local settings only, never the network."""
+    handshake. Reads local settings only, never the network. Images and video
+    are reported apart (premium_enabled_media): servers before them read any
+    name here as Premium handling generate_3d, and would skip the user's keys."""
     try:
         if not premium_active():
             return []
-        scene = bpy.context.scene
         return [name for name, (_label, prop) in PREMIUM_INTEGRATIONS.items()
-                if getattr(scene, prop, False) and (name != "worldlabs" or worldlabs_supported())]
+                if name not in PREMIUM_MEDIA_MODELS and addon_setting(prop, False)
+                and (name != "worldlabs" or worldlabs_supported())]
+    except Exception:
+        return []
+
+
+def premium_enabled_media():
+    """"image" and "video" when Premium runs them, for the handshake."""
+    try:
+        if not premium_active():
+            return []
+        return [name for name in PREMIUM_MEDIA_MODELS if addon_setting(PREMIUM_INTEGRATIONS[name][1], False)]
     except Exception:
         return []
 
@@ -6250,7 +7535,13 @@ def _premium_tag_redraw():
 
 
 def _premium_remember_usage(data):
-    usage = data.get("usage") if isinstance(data, dict) else None
+    if not isinstance(data, dict):
+        return
+    if isinstance(data.get("models"), list):
+        _premium_catalog["models"] = data["models"]
+    if "credit_offer" in data:
+        _premium_catalog["credit_offer"] = data["credit_offer"]
+    usage = data.get("usage")
     if isinstance(usage, dict):
         _premium_status.clear()
         _premium_status.update(usage)
@@ -6261,7 +7552,7 @@ def premium_request(method, path, payload=None, auth=True):
     """Send one request to the Premium server. Never raises: transport
     failures and non-JSON replies come back as {error, code, message}."""
     headers = {
-        "X-Addon-Version": ".".join(str(part) for part in bl_info["version"]),
+        "X-Addon-Version": ".".join(str(part) for part in ADDON_VERSION),
         "X-Addon-Protocol": str(ADDON_PROTOCOL_VERSION),
     }
     if auth:
@@ -6300,9 +7591,22 @@ def _premium_format_date(value):
     return f"{moment.strftime('%b')} {moment.day}"
 
 
-def _premium_remaining(status, pool):
-    counts = status.get(pool) or {}
-    return int(counts.get("remaining", max(0, counts.get("total", 0) - counts.get("used", 0))))
+def _credits(n):
+    return f"{n:,} credit{'' if n == 1 else 's'}"
+
+
+def _premium_balance(status):
+    """(left in total, monthly left, bought) from a usage summary. bought is
+    below zero after a refund of credits already spent."""
+    credits = status.get("credits") or {}
+    monthly = credits.get("monthly") or {}
+    return int(credits.get("remaining", 0)), int(monthly.get("remaining", 0)), int(credits.get("bought", 0))
+
+
+def _premium_plan(status):
+    """The plan's name, or None for a customer who only has bought credits."""
+    tier = status.get("tier")
+    return None if tier in (None, "credits") else str(tier).title()
 
 
 def premium_short_status():
@@ -6313,42 +7617,91 @@ def premium_short_status():
     if not _premium_status:
         return "Premium: activated"
     if not _premium_status.get("tier"):
-        return "Premium: subscription not active"
-    return (f"Premium: {str(_premium_status['tier']).title()}, "
-            f"{_premium_remaining(_premium_status, 'standard')} + "
-            f"{_premium_remaining(_premium_status, 'premium')} left")
+        return "Premium: no plan or credits"
+    plan = _premium_plan(_premium_status)
+    left = _credits(_premium_balance(_premium_status)[0])
+    return f"Premium: {plan}, {left}" if plan else f"Premium: {left}"
 
 
 def premium_summary(status=None):
     status = _premium_status if status is None else status
-    tier = status.get("tier")
-    if not tier:
-        return "Premium: no active subscription."
-    text = (f"Premium ({str(tier).title()}): {_premium_remaining(status, 'standard')} standard and "
-            f"{_premium_remaining(status, 'premium')} high-quality generations left")
-    reset = _premium_format_date(status.get("resets_at"))
-    return f"{text}, resets {reset}" if reset else text
+    if not status.get("tier"):
+        return "Premium: no plan or credits."
+    left, monthly, bought = _premium_balance(status)
+    plan = _premium_plan(status)
+    text = f"Premium ({plan}): {_credits(left)} left" if plan else f"Premium: {_credits(left)} left"
+    if bought < 0:
+        text += " (bought credits are below zero after a refund)"
+    elif plan and bought:
+        text += f" ({monthly:,} monthly + {bought:,} bought)"
+    reset = _premium_format_date(status.get("resets_at")) if plan else None
+    return f"{text}, monthly credits reset {reset}" if reset else text
 
 
-def _premium_high_locked():
-    """True once the server has said this plan has no high-quality allowance."""
-    return bool(_premium_status.get("tier")) and (_premium_status.get("premium") or {}).get("total", 0) == 0
+def _premium_model_rows(model, operation="generate"):
+    return [row for row in _premium_catalog.get("models") or []
+            if isinstance(row, dict) and row.get("model") == model and row.get("operation", "generate") == operation]
+
+
+def _premium_row_cost(row, unit):
+    """"20" (or "20 credits" with unit), plus "(30 from an image)" when an
+    image costs more than text."""
+    n = row["credits"]
+    text = _credits(n) if unit else f"{n:,}"
+    by_input = row.get("credits_by_input")
+    if isinstance(by_input, dict) and isinstance(by_input.get("image"), int) and by_input["image"] != n:
+        text += f" ({by_input['image']:,} from an image)"
+    return text
+
+
+def premium_costs(model, operation="generate"):
+    """What a model costs, e.g. "20 credits, high quality 110", from the last
+    /status, or "" before the server has said."""
+    rows = sorted(_premium_model_rows(model, operation), key=lambda row: row.get("quality") == "high")
+    rows = [row for row in rows if isinstance(row.get("credits"), int)]
+    if len(rows) == 1:
+        return _premium_row_cost(rows[0], unit=True)
+    return ", ".join(f"high quality {_premium_row_cost(row, unit=False)}" if row.get("quality") == "high"
+                     else _premium_row_cost(row, unit=True) for row in rows)
+
+
+def premium_video_credits():
+    for row in _premium_model_rows("h3", "video"):
+        by_resolution = row.get("credits_by_resolution")
+        if isinstance(by_resolution, dict) and by_resolution:
+            return by_resolution
+    return PREMIUM_VIDEO_CREDITS
+
+
+def premium_credit_offer():
+    """How credits are sold, e.g. {"price_cents": 55, "min": 10, "max": 1000,
+    "suggested": [25, 100, 300]}, or None until /status has answered or while
+    credits aren't on sale."""
+    offer = _premium_catalog.get("credit_offer")
+    if not isinstance(offer, dict) or not isinstance(offer.get("price_cents"), int):
+        return None
+    try:
+        low, high = int(offer.get("min", 1)), int(offer.get("max", 1000))
+        suggested = [int(n) for n in offer.get("suggested") or [] if low <= int(n) <= high]
+    except (TypeError, ValueError):
+        return None
+    return {"price_cents": offer["price_cents"], "min": low, "max": high, "suggested": suggested}
 
 
 def premium_default_quality():
     prefs = _premium_prefs()
     value = getattr(prefs, "premium_default_quality", "standard") if prefs else "standard"
-    if value not in ("standard", "high") or (value == "high" and _premium_high_locked()):
+    if value not in ("standard", "high"):
         return "standard"
     return value
 
 
-def _premium_quality(model, quality, from_image):
-    """An explicit quality wins. Otherwise Rodin, and Tripo from an image, use
-    high (their only option), and everything else the user's default."""
+def _premium_quality(model, quality):
+    """An explicit quality wins. Otherwise Rodin uses high (its only option),
+    and everything else the user's default."""
     if quality:
         return quality
-    if model == "rodin" or (model == "tripo" and from_image):
+    if model == "rodin":
         return "high"
     return premium_default_quality()
 
@@ -6369,19 +7722,23 @@ def premium_integration_status(integration, enabled):
     else:
         summary = premium_summary()
     quality = (f"Default quality: {premium_default_quality()}. Pass quality='high' only when the user asks "
-               "for more detail; it uses a high-quality generation.")
+               "for more detail; it costs more credits.")
     flow = {
         "hyper3d": ("Mode: PREMIUM. Behaves like FAL_AI mode: pass request_id to poll_rodin_job_status and "
-                    "import_generated_asset. Every Rodin generation counts as high-quality."),
+                    "import_generated_asset. Every Rodin generation is high quality."),
         "hunyuan3d": ("Mode: PREMIUM. Follow the OFFICIAL_API flow: generate_hunyuan3d_model, then "
                       "poll_hunyuan_job_status, then import_generated_asset_hunyuan with the ResultFile3Ds URL. "
                       + quality),
-        "tripo": "Mode: PREMIUM. From an image, Tripo is high-quality only. " + quality,
-        "meshy": ("Mode: PREMIUM. Meshy uses its latest model and every generation counts as standard "
-                  "quality. Models arrive at real-world size with their origin at the bottom."),
-        "worldlabs": ("Mode: PREMIUM. Every world is Marble 1.1 and uses a high-quality generation (Pro and "
-                      "up). One image or a text prompt per world."),
+        "tripo": "Mode: PREMIUM. " + quality,
+        "meshy": ("Mode: PREMIUM. Meshy uses its latest model at standard quality. Models arrive at "
+                  "real-world size with their origin at the bottom."),
+        "worldlabs": ("Mode: PREMIUM. World Labs Atlas, from one image or a text prompt per world. "
+                      "quality=\"standard\" makes a draft world in about 3 minutes; \"high\" refines it, "
+                      "which takes 20 to 40 minutes."),
     }[integration]
+    costs = premium_costs(PREMIUM_SERVER_MODELS[integration])
+    if costs:
+        flow += f" Each generation costs {costs}."
     return {"enabled": True, "mode": "PREMIUM", "message": f"{summary}. {flow}"}
 
 
@@ -6459,7 +7816,7 @@ def _premium_mime(suffix):
     return {"jpg": "image/jpeg", "jpeg": "image/jpeg", "webp": "image/webp"}.get(suffix, "image/png")
 
 
-def premium_create_job(model, quality="standard", text_prompt=None, image=None, bbox_condition=None):
+def premium_create_job(model, quality="standard", text_prompt=None, image=None, bbox_condition=None, extra=None):
     if bool(text_prompt) == bool(image):
         return {"error": "Give exactly one of a text prompt or an image."}
     if text_prompt and len(text_prompt) > 1024:
@@ -6480,6 +7837,7 @@ def premium_create_job(model, quality="standard", text_prompt=None, image=None, 
         payload.update(image_fields)
     if bbox_condition:
         payload["bbox_condition"] = bbox_condition
+    payload.update(extra or {})
     result = premium_request("POST", "/jobs", payload)
     if result.get("code") == "NETWORK_ERROR":
         # The first attempt may have reached the server; the same
@@ -6509,7 +7867,13 @@ def premium_import_job(request_id, name):
     files = _premium_job_files(job)
     if job.get("status") != "succeeded" or not files:
         return {"succeed": False, "error": "Generation isn't finished yet. Poll until COMPLETED, then import."}
-    return import_model_files(files, name)
+    result = import_model_files(files, name)
+    # The job's model key is "generate/<model>/<quality>/<input>".
+    parts = str(job.get("model") or "").split("/")
+    obj = bpy.data.objects.get(result.get("name") or "") if result.get("succeed") else None
+    if obj is not None and len(parts) == 4 and parts[0] == "generate":
+        tag_generated(obj, parts[1], premium_job=request_id)
+    return result
 
 
 # Rodin and Tripo: fal-style shapes, so the tools treat Premium like fal mode.
@@ -6549,13 +7913,13 @@ def premium_create_rodin_job(text_prompt=None, images=None, bbox_condition=None)
 
 
 def premium_create_tripo_job(text_prompt=None, image=None, quality=None):
-    quality = _premium_quality("tripo", quality, bool(image))
+    quality = _premium_quality("tripo", quality)
     return _premium_fal_reply(premium_create_job("tripo", quality, text_prompt=text_prompt, image=image))
 
 
 def premium_tripo_handlers():
     """Tripo commands, registered in Premium mode when its checkbox is on."""
-    if not (premium_active() and getattr(bpy.context.scene, "blendermcp_use_tripo", False)):
+    if not (premium_active() and addon_setting("use_tripo", False)):
         return {}
     return {
         "create_tripo_job": premium_create_tripo_job,
@@ -6611,26 +7975,121 @@ def premium_meshy_handlers():
     }
 
 
+# Rigging: the Premium server rigs on its own Tripo or Meshy key, from a
+# Premium job's model or from a GLB of the object uploaded here.
+
+def premium_rig_status(provider):
+    """{enabled, mode, message} for rigging with provider through Premium."""
+    label, prop = PREMIUM_INTEGRATIONS[provider]
+    if not addon_setting(prop, False):
+        return {"enabled": False, "mode": "PREMIUM", "message": (
+            f"{label} is turned off. To rig with it through Premium, check '{label}' in the MCP for Blender "
+            "sidebar (press N in the 3D Viewport).")}
+    if not _premium_model_rows(provider, "rig"):
+        premium_request("GET", "/status")
+    rows = [row for row in _premium_model_rows(provider, "rig") if isinstance(row.get("credits"), int)]
+    if not rows:
+        return {"enabled": False, "mode": "PREMIUM",
+                "message": f"Rigging with {label} isn't available through Premium yet."}
+    return {"enabled": True, "mode": "PREMIUM",
+            "message": f"Rigging with {label} through Premium costs {_credits(rows[0]['credits'])}."}
+
+
+def premium_create_rig_job(obj, provider, rig_type):
+    kind, ident, reason = rig_source(obj, provider, premium=True)
+    payload = {"client_request_id": str(uuid.uuid4()), "operation": "rig", "model": provider,
+               "quality": "standard", "rig_type": rig_type}
+    if kind == "job":
+        payload["source_job_id"] = ident
+    else:
+        temp_dir = tempfile.mkdtemp(prefix="blendermcp_rig_")
+        try:
+            path = export_rig_glb(obj, temp_dir, PREMIUM_RIG_MAX_BYTES)
+            with open(path, "rb") as f:
+                data = f.read()
+            target = premium_request("POST", "/uploads", {"file_name": "model.glb",
+                                                          "content_type": "model/gltf-binary", "size": len(data)})
+            if not target.get("upload_url") or not target.get("file_url"):
+                return target if target.get("code") else {"error": "Couldn't get a URL to upload the model to"}
+            response = requests.put(target["upload_url"], data=data,
+                                    headers={"Content-Type": "model/gltf-binary"}, timeout=FAL_UPLOAD_TIMEOUT)
+            if not 200 <= response.status_code < 300:
+                return {"error": f"Uploading the model failed (HTTP {response.status_code})"}
+            payload["model_url"] = target["file_url"]
+        except ValueError as e:
+            return {"error": str(e)}
+        except Exception:
+            return {"error": "Exporting or uploading the model failed. Check the internet connection and try again"}
+        finally:
+            with suppress(Exception):
+                shutil.rmtree(temp_dir)
+    result = premium_request("POST", "/jobs", payload)
+    if result.get("code") == "NETWORK_ERROR":
+        # The first attempt may have reached the server; the same
+        # client_request_id returns that job instead of charging again.
+        result = premium_request("POST", "/jobs", payload)
+    if not result.get("job_id"):
+        return result
+    return {"job_id": result["job_id"], "kind": "prm", "input": "task" if kind else "upload",
+            "why_uploaded": reason, "message": premium_summary()}
+
+
+def premium_poll_rig_job(job_id):
+    job = _premium_job(job_id)
+    if job.get("code") or "status" not in job:
+        return job
+    if job["status"] == "succeeded":
+        return {"status": "SUCCEEDED"}
+    if job["status"] == "failed":
+        return {"status": "FAILED", "error": (job.get("error") or "Rigging failed") + ". This attempt wasn't counted."}
+    return {"status": "IN_PROGRESS", "progress": job.get("progress")}
+
+
+def premium_import_rig(job_id, obj):
+    job = _premium_job(job_id)
+    if job.get("code"):
+        return {"succeed": False, **job}
+    files = [f for f in _premium_job_files(job) or [] if f.get("format") == "glb"]
+    if job.get("status") != "succeeded" or not files:
+        return {"succeed": False, "error": "Rigging isn't finished yet. Poll until it succeeds, then import."}
+    return import_rigged_url(files[0]["url"], obj)
+
+
 # World Labs: the same {status, progress | error} replies as on the user's own
-# key. The Premium server lists the world's files, each splat file with the
-# world's scale metadata, and "prm" tells these jobs apart.
+# key. The Premium server runs the whole Atlas chain and lists the world's
+# splat file with the source camera, and "prm" tells these jobs apart.
 
 _PREMIUM_WORLD_STATUS = {"succeeded": "SUCCEEDED", "failed": "FAILED"}
 
 
-def premium_create_worldlabs_job(text_prompt=None, image=None, name=None, **_unused):
+def premium_create_worldlabs_job(text_prompt=None, image=None, name=None, quality="standard", **_unused):
     if not worldlabs_supported():
         return {"error": worldlabs_needs_blender()}
-    if _premium_high_locked():
-        return premium_error("NOT_IN_PLAN", "Gaussian worlds use high-quality generations, which are included in "
-                                            "Premium Pro and up. Upgrade, or use your own World Labs API key.")
     if image and osp.isdir(str(image)):
         return {"error": "Through Premium, World Labs takes one image, not a folder. Pass one image, or use "
-                         "your own World Labs API key for several views."}
-    result = premium_create_job("worldlabs", "high", text_prompt=text_prompt, image=image)
+                         "your own World Labs Atlas API key for several photos of one place."}
+    extra = {}
+    if image:
+        # Read here (a URL too) so the server knows the image's shape, which
+        # picks the grid every view of the world is generated on.
+        try:
+            data, (width, height) = worldlabs_images(str(image).strip())[0]
+        except Exception as e:
+            return {"error": str(e)}
+        extra["image_aspect"] = round(width / height, 4)
+        image = ("." + _image_extension(data), base64.b64encode(data).decode("ascii"))
+    result = premium_create_job("atlas", quality, text_prompt=text_prompt, image=image, extra=extra)
     if not result.get("job_id"):
         return result
     return {"job_id": result["job_id"], "kind": "prm", "message": premium_summary()}
+
+
+def _image_extension(data):
+    if data.startswith(b"\x89PNG"):
+        return "png"
+    if data[:4] == b"RIFF":
+        return "webp"
+    return "jpg"
 
 
 def premium_poll_worldlabs_job(job_id=None, kind=None):
@@ -6645,12 +8104,12 @@ def premium_poll_worldlabs_job(job_id=None, kind=None):
     reply = {"status": _PREMIUM_WORLD_STATUS.get(job["status"], "IN_PROGRESS")}
     if job["status"] == "failed":
         reply["error"] = (job.get("error") or "Generation failed") + ". This attempt wasn't counted."
-    elif job.get("provider_status"):
-        reply["progress"] = job["provider_status"]
+    elif job.get("progress") or job.get("provider_status"):
+        reply["progress"] = job.get("progress") or job["provider_status"]
     return reply
 
 
-def premium_import_worldlabs(name, job_id=None, kind=None, resolution="500k"):
+def premium_import_worldlabs(name, job_id=None, kind=None, **_unused):
     if not job_id:
         return {"succeed": False, "error": "job_id is required"}
     job = _premium_job(job_id)
@@ -6659,19 +8118,12 @@ def premium_import_worldlabs(name, job_id=None, kind=None, resolution="500k"):
     files = job.get("files") or []
     if job.get("status") != "succeeded" or not files:
         return {"succeed": False, "error": "The world isn't finished yet. Poll until SUCCEEDED, then import."}
-    splats = [f for f in files if isinstance(f, dict) and f.get("role") == "splats" and f.get("url")]
-    chosen = (next((f for f in splats if f.get("resolution") == resolution), None)
-              or next((f for f in splats if f.get("resolution") == "500k"), None)
-              or (splats[0] if splats else None))
-    if not chosen:
+    splats = next((f for f in files if isinstance(f, dict) and f.get("role") == "splats" and f.get("url")), None)
+    if not splats:
         return {"succeed": False, "error": "The Premium server returned no splat file for this world"}
-    collider = next((f.get("url") for f in files if isinstance(f, dict) and f.get("role") == "collider"), None)
-    pano = next((f.get("url") for f in files if isinstance(f, dict) and f.get("role") == "panorama"), None)
-    result = import_world_assets(name, chosen["url"], chosen.get("resolution") or resolution,
-                                 chosen.get("metadata"), collider, pano)
-    if result.get("succeed"):
-        result["model"] = WORLDLABS_MODELS[WORLDLABS_PREMIUM_MODEL]
-    return result
+    metadata = splats.get("metadata") or {}
+    return import_world_assets(name, splats["url"], metadata.get("source_camera"),
+                               metadata.get("quality") or "standard")
 
 
 def premium_worldlabs_handlers():
@@ -6683,6 +8135,132 @@ def premium_worldlabs_handlers():
     }
 
 
+# Images and video: the Premium server runs Nano Banana Pro (credits per
+# image) and H3 Max (credits by resolution), and
+# signs fal storage uploads so the addon never holds a fal key. "prm" tells
+# these jobs apart from those on the user's own key.
+
+PREMIUM_MEDIA_MODELS = {"image": ("nano-banana-pro", "standard", "Nano Banana Pro"),
+                        "video": ("h3", "high", "H3 Max")}
+PREMIUM_MEDIA_NOT_LIVE = ("Premium doesn't offer {media} generation yet. Switch Generation Source to Your own API keys "
+                          "and use your own fal.ai key for now.")
+
+
+def _premium_offers(status, media):
+    """False when the Premium server's model list lacks this operation: a
+    server from before images and video. True when it can't tell."""
+    models = status.get("models") if isinstance(status, dict) else None
+    if not isinstance(models, list):
+        return True
+    return any(isinstance(row, dict) and row.get("operation") == media for row in models)
+
+
+def _premium_media_reply(result, media):
+    """A Premium reply, with an older server's refusals said plainly."""
+    message = str(result.get("message") or "") if isinstance(result, dict) else ""
+    if result.get("code") == "NOT_FOUND" or "Unsupported operation" in message:
+        return premium_error("NOT_AVAILABLE", PREMIUM_MEDIA_NOT_LIVE.format(media=media))
+    return result
+
+
+def premium_media_status():
+    """get_media_status in Premium mode: one /status call covers both."""
+    replies = {}
+    status = None
+    for media in ("image", "video"):
+        label, prop = PREMIUM_INTEGRATIONS[media]
+        if not addon_setting(prop, False):
+            replies[media] = {"enabled": False, "mode": "PREMIUM", "message": (
+                f"{label} is turned off. To use it through Premium, check '{label}' under 3D Blockout to Video in "
+                "the MCP for Blender sidebar (press N in the 3D Viewport).")}
+            continue
+        if status is None:
+            status = premium_request("GET", "/status")
+        if status.get("code") in {"NETWORK_ERROR", "BAD_RESPONSE"} and _premium_status.get("tier"):
+            summary = premium_summary() + " (cached; the Premium server is unreachable right now)"
+        elif status.get("code"):
+            replies[media] = {"enabled": False, "mode": "PREMIUM", "message": status["message"]}
+            continue
+        else:
+            summary = premium_summary()
+        if not status.get("code") and not _premium_offers(status, media):
+            replies[media] = {"enabled": False, "mode": "PREMIUM",
+                              "message": PREMIUM_MEDIA_NOT_LIVE.format(media=media)}
+            continue
+        if media == "image":
+            costs = premium_costs("nano-banana-pro", "image")
+            flow = "Images are Nano Banana Pro" + (f", {costs} each." if costs else ".")
+        else:
+            by_resolution = ", ".join(f"{res} {n:,}" for res, n in premium_video_credits().items())
+            flow = (f"Videos are H3 Max and cost credits by resolution: {by_resolution}. "
+                    f"Default resolution: {media_video_resolution()}.")
+        replies[media] = {"enabled": True, "mode": "PREMIUM", "model": PREMIUM_MEDIA_MODELS[media][2],
+                          "message": f"{summary}. {flow}"}
+    return replies
+
+
+def _premium_upload_target(file_name, content_type, size):
+    result = premium_request("POST", "/uploads", {"file_name": file_name, "content_type": content_type, "size": size})
+    return _premium_media_reply(result, "video" if content_type.startswith("video/") else "image")
+
+
+def premium_create_media_job(media, prompt=None, images=None, video=None, aspect_ratio=None, resolution=None):
+    model, quality, label = PREMIUM_MEDIA_MODELS[media]
+    try:
+        image_urls = upload_media(images, "image", _premium_upload_target)
+        video_url = upload_media([video], "video", _premium_upload_target)[0] if media == "video" else None
+    except (OSError, ValueError) as e:
+        return {"error": str(e)}
+    payload = {"client_request_id": str(uuid.uuid4()), "operation": media, "model": model, "quality": quality}
+    if prompt:
+        payload["prompt"] = prompt
+    if image_urls:
+        payload["image_urls"] = image_urls
+    if media == "image" and aspect_ratio:
+        payload["aspect_ratio"] = aspect_ratio
+    if media == "video":
+        resolution = resolution or media_video_resolution()
+        payload["video_url"] = video_url
+        payload["resolution"] = resolution
+    result = premium_request("POST", "/jobs", payload)
+    if result.get("code") == "NETWORK_ERROR":
+        # The first attempt may have reached the server; the same
+        # client_request_id returns that job instead of charging again.
+        result = premium_request("POST", "/jobs", payload)
+    if not result.get("job_id"):
+        return _premium_media_reply(result, media)
+    reply = {"job_id": result["job_id"], "kind": "prm", "model": label, "message": premium_summary()}
+    if media == "video":
+        reply["resolution"] = resolution
+    return reply
+
+
+def premium_poll_media_job(job_id):
+    job = _premium_job(job_id)
+    if job.get("code") or "status" not in job:
+        return job
+    if job["status"] == "succeeded":
+        return {"status": "COMPLETED"}
+    if job["status"] == "failed":
+        return {"status": "FAILED", "error": (job.get("error") or "Generation failed") + ". This attempt wasn't counted."}
+    if job["status"] == "reserved":
+        return {"status": "IN_QUEUE"}
+    provider = job.get("provider_status")
+    return {"status": provider if provider in ("IN_QUEUE", "IN_PROGRESS") else "IN_PROGRESS"}
+
+
+def premium_save_media(media, job_id, name):
+    job = _premium_job(job_id)
+    if job.get("code"):
+        return {"succeed": False, **job}
+    files = job.get("files") or []
+    file = next((f for f in files if isinstance(f, dict) and f.get("role") == media and f.get("url")), None)
+    if job.get("status") != "succeeded" or not file:
+        return {"succeed": False, "error": f"The {media} isn't finished yet. Poll until COMPLETED, then save it."}
+    label = PREMIUM_MEDIA_MODELS.get(media, ("", "", "Premium"))[2]
+    return finish_media_save(file, media, name, label, file.get("resolution"))
+
+
 # Hunyuan: Tencent-style shapes, so server.py wraps JobId as job_<id> and
 # reads Status / ResultFile3Ds exactly as it does for OFFICIAL_API.
 
@@ -6690,7 +8268,7 @@ _PREMIUM_TENCENT_STATUS = {"reserved": "WAIT", "running": "RUN", "succeeded": "D
 
 
 def premium_create_hunyuan_job(text_prompt=None, image=None, quality=None):
-    quality = _premium_quality("hunyuan", quality, bool(image))
+    quality = _premium_quality("hunyuan", quality)
     result = premium_create_job("hunyuan", quality, text_prompt=text_prompt, image=image)
     if not result.get("job_id"):
         return result
@@ -6732,10 +8310,19 @@ def _premium_draw_quality(prefs, layout, text="Default quality"):
     row = layout.row(align=True)
     row.label(text=text)
     row.prop_enum(prefs, "premium_default_quality", "standard")
-    locked = _premium_high_locked()
-    sub = row.row(align=True)
-    sub.enabled = not locked
-    sub.prop_enum(prefs, "premium_default_quality", "high", text="High (Pro)" if locked else "High")
+    row.prop_enum(prefs, "premium_default_quality", "high")
+
+
+def premium_cost_label(model, operation="generate"):
+    """For an integration's sidebar section in Premium mode."""
+    costs = premium_costs(model, operation)
+    return f"Premium: {costs}" if costs else "Runs through Premium"
+
+
+def _premium_draw_buy(layout):
+    """Buy credits, once the server has said they're on sale."""
+    if premium_credit_offer():
+        layout.operator("blendermcp.premium_buy_credits", text="Buy credits", icon='ADD')
 
 
 def premium_draw_preferences(prefs, box):
@@ -6752,6 +8339,8 @@ def premium_draw_preferences(prefs, box):
                   icon='INFO')
     _premium_draw_quality(prefs, col)
     row = col.row(align=True)
+    if prefs.premium_instance_id:
+        _premium_draw_buy(row)
     row.operator("blendermcp.premium_open_account", text="Manage account", icon='URL')
     row.operator("wm.url_open", text="Get Premium", icon='FUND').url = PREMIUM_PRICING_URL + "?ref=addon-prefs"
 
@@ -6776,14 +8365,19 @@ def premium_draw_panel(layout, prefs):
     elif not _premium_status:
         col.operator("blendermcp.premium_refresh", text="Load plan", icon='FILE_REFRESH')
     elif not _premium_status.get("tier"):
-        col.label(text="Your subscription isn't active.")
+        col.label(text="Subscribe or buy credits to generate.")
         row = col.row(align=True)
+        _premium_draw_buy(row)
         row.operator("blendermcp.premium_open_account", text="Manage account", icon='URL')
         row.operator("wm.url_open", text="Get Premium", icon='FUND').url = PREMIUM_PRICING_URL + "?ref=addon-sidebar"
-    elif prefs is not None:
-        # Quality only means something once there's a plan to spend.
-        col.separator()
-        _premium_draw_quality(prefs, col, text="Quality")
+    else:
+        row = col.row(align=True)
+        _premium_draw_buy(row)
+        row.operator("blendermcp.premium_refresh", text="Refresh", icon='FILE_REFRESH')
+        if prefs is not None:
+            # Quality only means something once there are credits to spend.
+            col.separator()
+            _premium_draw_quality(prefs, col, text="Quality")
 
 
 class BLENDERMCP_OT_PremiumActivate(bpy.types.Operator):
@@ -6800,16 +8394,20 @@ class BLENDERMCP_OT_PremiumActivate(bpy.types.Operator):
         result = premium_request("POST", "/activate", {
             "license_key": key,
             "device_name": socket.gethostname() or "Blender",
+            "machine_id": premium_machine_id(),
         }, auth=False)
         if result.get("code") or not result.get("instance_id"):
             self.report({'ERROR'}, result.get("message") or "Activation failed.")
             return {'CANCELLED'}
         prefs.premium_instance_id = result["instance_id"]
         prefs.generation_source = "PREMIUM"
-        # Premium covers every generator, so switch them all on in this scene.
+        # Model costs and credit packs come with /status, not /activate.
+        premium_request("GET", "/status")
+        # Premium covers every generator, so switch them all on.
         for _label, prop in PREMIUM_INTEGRATIONS.values():
             with suppress(Exception):
-                setattr(context.scene, prop, True)
+                setattr(prefs, prop, True)
+        save_addon_preferences()
         _premium_tag_redraw()
         self.report({'INFO'}, premium_summary())
         return {'FINISHED'}
@@ -6832,6 +8430,7 @@ class BLENDERMCP_OT_PremiumDeactivate(bpy.types.Operator):
             # Without an activation Premium can't generate, so go back to own keys.
             # The license key stays filled in, so reactivating is one click.
             prefs.generation_source = "BYOK"
+            save_addon_preferences()
         _premium_status.clear()
         # Deactivate runs from Preferences; the 3D Viewport sidebar won't redraw on its own.
         _premium_tag_redraw()
@@ -6842,7 +8441,7 @@ class BLENDERMCP_OT_PremiumDeactivate(bpy.types.Operator):
 class BLENDERMCP_OT_PremiumRefresh(bpy.types.Operator):
     bl_idname = "blendermcp.premium_refresh"
     bl_label = "Refresh Premium Status"
-    bl_description = "Fetch your plan and remaining generations"
+    bl_description = "Fetch your plan and credits"
 
     def execute(self, context):
         result = premium_request("GET", "/status")
@@ -6850,6 +8449,61 @@ class BLENDERMCP_OT_PremiumRefresh(bpy.types.Operator):
             self.report({'ERROR'}, result["message"])
             return {'CANCELLED'}
         self.report({'INFO'}, premium_summary())
+        return {'FINISHED'}
+
+
+# The Buy credits amounts, rebuilt only when the server's suggestions change.
+# Blender keeps pointers into these strings without owning them, so a new
+# list on every call (it asks on every hover) frees labels still on screen
+# and the menu shows garbage.
+_premium_amount_cache = {"suggested": None, "items": []}
+
+
+def _premium_amount_items(self, context):
+    suggested = tuple((premium_credit_offer() or {}).get("suggested", []))
+    if suggested != _premium_amount_cache["suggested"]:
+        items = [(str(n), f"{n:,}", f"Buy {_credits(n)}") for n in suggested]
+        items.append(("OTHER", "Other", "Choose how many"))
+        _premium_amount_cache.update(suggested=suggested, items=items)
+    return _premium_amount_cache["items"]
+
+
+class BLENDERMCP_OT_PremiumBuyCredits(bpy.types.Operator):
+    bl_idname = "blendermcp.premium_buy_credits"
+    bl_label = "Buy Credits"
+    bl_description = "Buy credits for this license key. They're used after your monthly credits and never expire"
+
+    amount: bpy.props.EnumProperty(name="Amount", items=_premium_amount_items)
+    credits: bpy.props.IntProperty(name="Credits", default=1000, min=1)
+
+    def _count(self):
+        return self.credits if self.amount == "OTHER" else int(self.amount)
+
+    def invoke(self, context, event):
+        offer = premium_credit_offer()
+        if not offer:
+            self.report({'ERROR'}, "Credits aren't on sale yet.")
+            return {'CANCELLED'}
+        self.credits = max(offer["min"], min(self.credits, offer["max"]))
+        return context.window_manager.invoke_props_dialog(self)
+
+    def draw(self, context):
+        offer = premium_credit_offer() or {"price_cents": 0, "min": 1, "max": 1000}
+        layout = self.layout
+        layout.row().prop(self, "amount", expand=True)
+        if self.amount == "OTHER":
+            layout.prop(self, "credits")
+        count = self._count()
+        layout.label(text=f"{_credits(count)}: ${count * offer['price_cents'] / 100:.2f}, plus tax where it applies")
+        layout.label(text=f"{offer['min']:,} to {offer['max']:,} at a time. Bought credits never expire.")
+
+    def execute(self, context):
+        result = premium_request("POST", "/checkout", {"credits": self._count()})
+        if result.get("code") or not result.get("checkout_url"):
+            self.report({'ERROR'}, result.get("message") or "Couldn't start the checkout.")
+            return {'CANCELLED'}
+        bpy.ops.wm.url_open(url=result["checkout_url"])
+        self.report({'INFO'}, "Checkout opened in your browser. After paying, click Refresh to see your credits.")
         return {'FINISHED'}
 
 
@@ -6871,9 +8525,1670 @@ PREMIUM_CLASSES = (
     BLENDERMCP_OT_PremiumActivate,
     BLENDERMCP_OT_PremiumDeactivate,
     BLENDERMCP_OT_PremiumRefresh,
+    BLENDERMCP_OT_PremiumBuyCredits,
     BLENDERMCP_OT_PremiumOpenAccount,
 )
 #endregion
+
+#region RenderBoy
+# Render the open scene with Cycles on RenderBoy's cloud GPUs, paid from the
+# person's own RenderBoy credit (https://renderboy.dev).
+#
+# Connect signs in with the OAuth 2.0 device authorization grant (RFC 8628):
+# the browser shows a code to approve, and the add-on gets a token for
+# RenderBoy's REST API. The token lives in the add-on preferences (or
+# BLENDERMCP_RENDERBOY_TOKEN), never on a Scene, where it would be saved inside
+# every .blend, the one uploaded for rendering included.
+#
+# Nothing here holds Blender's main thread on the network: the sign-in polls
+# from a timer with each request on a worker thread, and the upload, the job's
+# long poll and the downloads run on worker threads. The socket commands only
+# start them or read where they are, and the MCP server does the waiting.
+RENDERBOY_API_URL_DEFAULT = "https://api.renderboy.dev"
+RENDERBOY_SITE_URL = "https://renderboy.dev"
+RENDERBOY_CREDIT_URL = RENDERBOY_SITE_URL + "/credits"
+# Pages on renderboy.dev the add-on opens carry this, so a sign-up or a purchase
+# from them is counted as coming from MCP for Blender.
+RENDERBOY_REF = "mcp-for-blender"
+RENDERBOY_CLIENT_ID = "mcp-for-blender"
+RENDERBOY_DEVICE_GRANT = "urn:ietf:params:oauth:grant-type:device_code"
+RENDERBOY_DEVICE_AUTHORIZATION_PATH = "/oauth/device_authorization"
+RENDERBOY_TOKEN_PATH = "/oauth/token"
+RENDERBOY_HEADERS = {"User-Agent": "mcp-for-blender/" + ".".join(str(part) for part in ADDON_VERSION)}
+RENDERBOY_TIMEOUT = (10, 60)
+RENDERBOY_PUT_TIMEOUT = (10, 600)
+# The farm renders files saved by Blender 4.0 to 5.3, each on a Blender of its own series. A file of
+# an older Blender is refused: 4.0 changed how materials and lights render, so it would not look
+# as it does here.
+RENDERBOY_MIN_BLENDER = (4, 0)
+RENDERBOY_MAX_BLENDER = (5, 3)
+RENDERBOY_BLENDERS = "Blender {}.{} to {}.{}".format(*RENDERBOY_MIN_BLENDER, *RENDERBOY_MAX_BLENDER)
+RENDERBOY_FINAL_STATES = ("done", "failed", "cancelled")
+# GET /v1/jobs/{id} waits up to 50 s for a change.
+RENDERBOY_WAIT_SECONDS = 50
+# PUTs of the file before giving up: each after POST /v1/uploads gave a fresh link.
+RENDERBOY_UPLOAD_ROUNDS = 3
+# How long RenderBoy may take to store an arrived file before the render is given up.
+RENDERBOY_STORE_TIMEOUT = 1800
+RENDERBOY_PREPARE_TIMEOUT = 3600
+RENDERBOY_JOB_ID = re.compile(r"^job_[0-9A-Za-z]+$")
+RENDERBOY_IDEMPOTENCY_KEY = re.compile(r"^[A-Za-z0-9_-]{1,128}$")
+RENDERBOY_SUBMISSION_PREFIX = "rbsub_"
+# The add-on's own Scene properties that hold credentials (API keys, secrets,
+# the Hyper3D trial key), stripped from the copy that is uploaded.
+RENDERBOY_SECRET_PROPERTY = r"^blendermcp_\w*(key|secret|token|password|license)"
+RENDERBOY_TRANSIENT_ERRORS = ("NETWORK_ERROR", "BAD_RESPONSE", "INTERNAL_ERROR", "BACKEND_UNAVAILABLE",
+                              "RATE_LIMITED")
+
+_renderboy_lock = threading.Lock()
+_renderboy_stop = threading.Event()
+# The account as /v1/me last answered (email, credit_usd, add_credit_url), or
+# {"signed_out": True} once RenderBoy refused the token.
+_renderboy_account = {}
+_renderboy_login = None
+_renderboy_jobs = {}          # job id -> RenderBoy's latest answer for it
+_renderboy_job_errors = {}    # job id -> the error that stopped following it
+_renderboy_followers = {}     # job id -> the thread long-polling it
+_renderboy_submissions = {}   # submission id -> how far its preparing and upload got
+_renderboy_keys = {}          # idempotency key -> submission id
+_renderboy_fetches = {}       # job id -> its download
+_renderboy_resuming = set()   # job ids whose resume RenderBoy hasn't answered yet
+_renderboy_threads = set()
+# The last render's failure or refusal, for the panel: {"error": {code, message,
+# fix}, "job_id": the job it stopped, if any}.
+_renderboy_last_error = {}
+# "epoch" counts the accounts this session: work started for an earlier one
+# (Disconnect, or another account connected) is dropped when it answers.
+# "refreshed_at": when /v1/me was last asked (time.monotonic()).
+_renderboy_ui = {"dirty": False, "epoch": 0, "refreshed_at": float("-inf")}
+# The panel reloads the credit when it is shown and it is older than this.
+RENDERBOY_CREDIT_REFRESH_S = 60.0
+
+
+def renderboy_site_link(url):
+    """`url` with ?ref=mcp-for-blender when it is a page on renderboy.dev (not the
+    API or file hosts) without a ref of its own; anything else as it is."""
+    try:
+        parts = urlparse(url or "")
+    except ValueError:
+        return url
+    if parts.netloc not in ("renderboy.dev", "www.renderboy.dev"):
+        return url
+    query = parse_qsl(parts.query, keep_blank_values=True)
+    if any(key == "ref" for key, _value in query):
+        return url
+    return urlunparse(parts._replace(query=urlencode(query + [("ref", RENDERBOY_REF)])))
+
+
+def renderboy_error(code, message, fix):
+    """An error in RenderBoy's own shape, for what goes wrong on this side."""
+    return {"code": code, "message": message, "fix": fix}
+
+
+RENDERBOY_NOT_CONNECTED = renderboy_error(
+    "NOT_CONNECTED", "Blender isn't connected to RenderBoy.",
+    "In Blender's sidebar (N) open MCP for Blender, tick RenderBoy under Cloud Rendering and click "
+    "Connect RenderBoy.")
+RENDERBOY_NETWORK_ERROR = renderboy_error(
+    "NETWORK_ERROR", "Couldn't reach RenderBoy.", "Check the internet connection and try again.")
+
+
+def renderboy_api_url():
+    """The API's base URL: BLENDERMCP_RENDERBOY_API_URL, else RenderBoy's own."""
+    return (os.getenv("BLENDERMCP_RENDERBOY_API_URL", "").strip() or RENDERBOY_API_URL_DEFAULT).rstrip("/")
+
+
+def renderboy_enabled():
+    """RenderBoy's switch. A preference, not saved in each .blend: once ticked
+    it stays on in every file, like the sign-in."""
+    return bool(getattr(_premium_prefs(), "use_renderboy", False))
+
+
+def renderboy_token_source():
+    """"preferences", "environment", or None when not connected."""
+    prefs = _premium_prefs()
+    if prefs is not None and getattr(prefs, "renderboy_token", ""):
+        return "preferences"
+    if os.getenv("BLENDERMCP_RENDERBOY_TOKEN", "").strip():
+        return "environment"
+    return None
+
+
+def renderboy_token():
+    prefs = _premium_prefs()
+    value = getattr(prefs, "renderboy_token", "") if prefs else ""
+    return (value or os.getenv("BLENDERMCP_RENDERBOY_TOKEN", "")).strip()
+
+
+def renderboy_client():
+    """A client for the current settings. Made on the main thread, usable on any."""
+    client = RenderBoyClient(renderboy_api_url(), renderboy_token())
+    client.epoch = _renderboy_ui["epoch"]
+    return client
+
+
+def _renderboy_current(client):
+    """Whether work done with `client` is still for the account connected now."""
+    return client is None or client.epoch is None or client.epoch == _renderboy_ui["epoch"]
+
+
+def _renderboy_forget_renders():
+    """Forget the renders listed for the account that was connected (Disconnect,
+    or another account connecting), so the panel never shows one account's
+    jobs under another."""
+    with _renderboy_lock:
+        _renderboy_ui["epoch"] += 1
+        for registry in (_renderboy_jobs, _renderboy_job_errors, _renderboy_followers, _renderboy_submissions,
+                         _renderboy_keys, _renderboy_fetches, _renderboy_resuming, _renderboy_last_error):
+            registry.clear()
+    _renderboy_mark_dirty()
+
+
+def _renderboy_note_error(error, job_id=None, client=None, name=None):
+    """Keep a render's failure or refusal for the panel, as well as the agent.
+    `name` is the .blend's, for a refusal that never made a job."""
+    if not isinstance(error, dict) or not _renderboy_current(client):
+        return
+    with _renderboy_lock:
+        _renderboy_last_error.clear()
+        _renderboy_last_error.update(error=dict(error), job_id=job_id, name=name)
+    _renderboy_mark_dirty()
+
+
+def _renderboy_json(response):
+    try:
+        data = response.json()
+    except Exception:
+        return None
+    return data if isinstance(data, dict) else None
+
+
+class RenderBoyClient:
+    """RenderBoy's REST API. Never raises: each call answers (data, None), or
+    (None, error) with RenderBoy's {code, message, fix} exactly as it sent it."""
+
+    def __init__(self, api_url, token=None, http=None):
+        self.api_url = str(api_url).rstrip("/")
+        self.token = token
+        self.http = http
+        # The account epoch it was made in (renderboy_client); None: unchecked.
+        self.epoch = None
+
+    def _http(self):
+        return self.http or requests
+
+    def request(self, method, path, body=None, params=None, timeout=RENDERBOY_TIMEOUT, auth=True):
+        headers = dict(RENDERBOY_HEADERS)
+        if auth:
+            if not self.token:
+                return None, dict(RENDERBOY_NOT_CONNECTED)
+            headers["Authorization"] = f"Bearer {self.token}"
+        url = path if path.startswith(("https://", "http://")) else self.api_url + path
+        try:
+            response = self._http().request(method, url, headers=headers, json=body, params=params,
+                                             timeout=timeout)
+        except Exception:
+            return None, dict(RENDERBOY_NETWORK_ERROR)
+        data = _renderboy_json(response)
+        if response.status_code >= 400:
+            error = (data or {}).get("error")
+            if isinstance(error, dict) and error.get("code"):
+                if error["code"] == "UNAUTHORIZED" and auth:
+                    # Revoked on renderboy.dev: the sidebar offers Connect again.
+                    _renderboy_account["signed_out"] = True
+                    _renderboy_mark_dirty()
+                return None, error
+            return None, renderboy_error("BAD_RESPONSE", f"RenderBoy answered HTTP {response.status_code}.",
+                                         "Try again in a few minutes.")
+        if data is None:
+            return None, renderboy_error("BAD_RESPONSE", "RenderBoy's answer wasn't JSON.",
+                                         "Try again in a few minutes.")
+        return data, None
+
+    def _form(self, url, fields):
+        try:
+            response = self._http().request("POST", url, headers=dict(RENDERBOY_HEADERS), data=fields,
+                                            timeout=RENDERBOY_TIMEOUT)
+        except Exception:
+            return None, None
+        return response.status_code, _renderboy_json(response) or {}
+
+    def device_authorization(self, device_name):
+        """Start a sign-in (RFC 8628 3.1): (answer, None) or (None, message)."""
+        status, data = self._form(self.api_url + RENDERBOY_DEVICE_AUTHORIZATION_PATH,
+                                  {"client_id": RENDERBOY_CLIENT_ID, "device_name": device_name})
+        if status is None:
+            return None, RENDERBOY_NETWORK_ERROR["message"]
+        if status != 200 or not data.get("device_code") or not data.get("user_code"):
+            return None, _renderboy_oauth_message(data) or f"RenderBoy answered HTTP {status}."
+        return {**data, "token_endpoint": self.api_url + RENDERBOY_TOKEN_PATH}, None
+
+    def device_token(self, token_endpoint, device_code):
+        """One token request (RFC 8628 3.4): see renderboy_token_reply."""
+        status, data = self._form(token_endpoint, {"grant_type": RENDERBOY_DEVICE_GRANT,
+                                                   "device_code": device_code, "client_id": RENDERBOY_CLIENT_ID})
+        if status is None:
+            return "retry", RENDERBOY_NETWORK_ERROR["message"]
+        return renderboy_token_reply(status, data)
+
+
+def _renderboy_oauth_message(data):
+    error = data.get("error")
+    if isinstance(error, dict):
+        return error.get("message")
+    return data.get("message") or data.get("error_description")
+
+
+# RFC 8628 3.5's errors; RenderBoy may also send its own {code, message, fix}.
+_RENDERBOY_OAUTH_STATES = {
+    "authorization_pending": "pending",
+    "slow_down": "slow_down",
+    "access_denied": "denied",
+    "expired_token": "expired",
+}
+
+
+def renderboy_token_reply(status, data):
+    """What one token request said: ("approved", answer), ("pending", None),
+    ("slow_down", None), ("denied", message), ("expired", message), ("retry",
+    message) for a passing failure, or ("failed", message)."""
+    data = data if isinstance(data, dict) else {}
+    if status == 200 and data.get("access_token"):
+        return "approved", data
+    error = data.get("error")
+    code = error.get("code") if isinstance(error, dict) else error
+    state = _RENDERBOY_OAUTH_STATES.get(str(code or "").lower())
+    message = _renderboy_oauth_message(data)
+    if state in ("pending", "slow_down"):
+        return state, None
+    if state:
+        return state, message
+    if status == 429 or status >= 500:
+        return "retry", message
+    return "failed", message or f"RenderBoy answered HTTP {status}."
+
+
+def _renderboy_spawn(fn, *args):
+    thread = threading.Thread(target=fn, args=args, daemon=True)
+    with _renderboy_lock:
+        _renderboy_threads.add(thread)
+    thread.start()
+    return thread
+
+
+def _renderboy_mark_dirty():
+    _renderboy_ui["dirty"] = True
+
+
+class RenderBoyDeviceLogin:
+    """One Connect click, as RFC 8628's device authorization grant.
+
+    tick() is called from a bpy.app.timers callback on the main thread. Each
+    request runs on a worker thread (`spawn`), so the panel stays live while
+    the person approves the code in their browser."""
+
+    FINISHED = ("approved", "denied", "expired", "failed", "cancelled")
+
+    def __init__(self, client, device_name, clock=time.monotonic, spawn=None):
+        self.client = client
+        self.device_name = device_name
+        self.clock = clock
+        self.spawn = spawn or _renderboy_spawn
+        self.state = "starting"
+        self.message = ""
+        self.user_code = ""
+        self.verification_uri = ""
+        self.verification_uri_complete = ""
+        self.answer = None
+        self.opened = False
+        self._token_endpoint = None
+        self._device_code = None
+        self._interval = 5
+        self._next_poll = 0.0
+        self._expires_at = None
+        self._started = False
+        self._busy = False
+        self._result = None
+
+    @property
+    def finished(self):
+        return self.state in self.FINISHED
+
+    @property
+    def link(self):
+        return self.verification_uri_complete or self.verification_uri
+
+    def cancel(self):
+        if not self.finished:
+            self.state, self.message = "cancelled", "Sign-in cancelled."
+
+    def _launch(self, fn):
+        self._busy = True
+
+        def run():
+            try:
+                result = fn()
+            except Exception as e:
+                result = ("failed", str(e))
+            self._result = result
+            self._busy = False
+
+        self.spawn(run)
+
+    def _authorize(self):
+        answer, message = self.client.device_authorization(self.device_name)
+        return ("authorized", answer) if answer else ("failed", message)
+
+    def _poll(self):
+        return self.client.device_token(self._token_endpoint, self._device_code)
+
+    def _handle(self, kind, payload):
+        now = self.clock()
+        if kind == "authorized":
+            self.user_code = str(payload.get("user_code") or "")
+            self.verification_uri = str(payload.get("verification_uri") or "")
+            self.verification_uri_complete = str(payload.get("verification_uri_complete") or "")
+            self._device_code = payload["device_code"]
+            self._token_endpoint = payload["token_endpoint"]
+            self._interval = max(1, int(payload.get("interval") or 5))
+            self._expires_at = now + max(1, int(payload.get("expires_in") or 600))
+            self._next_poll = now + self._interval
+            self.state = "waiting"
+        elif kind == "approved":
+            self.answer, self.state, self.message = payload, "approved", "Connected."
+        elif kind == "slow_down":
+            # RFC 8628 3.5: every slow_down adds 5 seconds for good.
+            self._interval += 5
+            self._next_poll = now + self._interval
+        elif kind in ("pending", "retry"):
+            self._next_poll = now + self._interval
+        elif kind == "denied":
+            self.state, self.message = "denied", "Sign-in was declined in the browser."
+        elif kind == "expired":
+            self.state, self.message = "expired", "The code expired. Click Connect RenderBoy again."
+        else:
+            self.state, self.message = "failed", f"Couldn't connect: {payload or 'unknown error'}"
+
+    def tick(self):
+        """Move the sign-in on. Seconds until the next tick, or None once finished."""
+        if self.finished:
+            return None
+        if self._busy:
+            return 0.25
+        if self._result is not None:
+            (kind, payload), self._result = self._result, None
+            if not self.finished:
+                self._handle(kind, payload)
+            if self.finished:
+                return None
+        if self.state == "starting":
+            if not self._started:
+                self._started = True
+                self._launch(self._authorize)
+            return 0.25
+        now = self.clock()
+        if self._expires_at is not None and now >= self._expires_at:
+            self._handle("expired", None)
+            return None
+        if now >= self._next_poll:
+            self._launch(self._poll)
+        return 0.25
+
+
+def _renderboy_open_url(url):
+    if not url:
+        return
+    try:
+        bpy.ops.wm.url_open(url=url)
+    except Exception as e:
+        print(f"BlenderMCP: couldn't open {url}: {e}")
+
+
+def _renderboy_save_login(answer):
+    """Keep an approved sign-in's token in the preferences. Main thread only."""
+    prefs = _premium_prefs()
+    account = answer.get("account") if isinstance(answer.get("account"), dict) else {}
+    before = _renderboy_account.get("email") or (getattr(prefs, "renderboy_email", "") if prefs else "")
+    if before != (account.get("email") or "") or not account.get("email"):
+        _renderboy_forget_renders()
+    if prefs is not None:
+        prefs.renderboy_token = answer["access_token"]
+        prefs.renderboy_email = str(account.get("email") or "")
+        save_addon_preferences()
+    with _renderboy_lock:
+        _renderboy_account.clear()
+        _renderboy_account.update(account)
+    renderboy_refresh_account()
+
+
+def _renderboy_busy():
+    with _renderboy_lock:
+        for thread in list(_renderboy_threads):
+            if not thread.is_alive():
+                _renderboy_threads.discard(thread)
+        return bool(_renderboy_threads)
+
+
+def _renderboy_timer():
+    """Main thread: moves a sign-in on and redraws the sidebar when a worker
+    has news. Runs while there is something to watch."""
+    global _renderboy_login
+    delay = None
+    login = _renderboy_login
+    if login is not None and not login.finished:
+        delay = login.tick()
+        if login.state == "waiting" and not login.opened:
+            login.opened = True
+            _renderboy_open_url(login.link)
+            _renderboy_mark_dirty()
+        if login.finished:
+            if login.state == "approved":
+                _renderboy_save_login(login.answer)
+                _renderboy_login = None
+            _renderboy_mark_dirty()
+    if _renderboy_ui["dirty"]:
+        _renderboy_ui["dirty"] = False
+        _premium_tag_redraw()
+    if _renderboy_busy():
+        delay = min(delay or 0.5, 0.5)
+    return delay
+
+
+def _renderboy_wake():
+    """Start the sidebar timer if it isn't running. Main thread only.
+    Persistent, or opening another .blend would stop a sign-in or a render
+    download halfway, with nothing to say so."""
+    try:
+        if not bpy.app.timers.is_registered(_renderboy_timer):
+            bpy.app.timers.register(_renderboy_timer, first_interval=0.1, persistent=True)
+    except Exception:
+        pass
+
+
+def renderboy_start_login(device_name=None):
+    """Connect: start a device sign-in. Main thread only."""
+    global _renderboy_login
+    if _renderboy_login is not None:
+        _renderboy_login.cancel()
+    _renderboy_login = RenderBoyDeviceLogin(RenderBoyClient(renderboy_api_url()),
+                                            device_name or socket.gethostname() or "Blender")
+    _renderboy_wake()
+    return _renderboy_login
+
+
+def _renderboy_account_worker(client):
+    _renderboy_ui["refreshed_at"] = time.monotonic()
+    data, error = client.request("GET", "/v1/me")
+    if not _renderboy_current(client):
+        return
+    before = _renderboy_account.get("email")
+    if not error and before and data.get("email") and data["email"] != before:
+        # The token now belongs to someone else (BLENDERMCP_RENDERBOY_TOKEN changed).
+        _renderboy_forget_renders()
+    with _renderboy_lock:
+        if error and error.get("code") == "UNAUTHORIZED":
+            _renderboy_account.clear()
+            _renderboy_account["signed_out"] = True
+        elif error:
+            _renderboy_account["error"] = error.get("message")
+        else:
+            _renderboy_account.clear()
+            _renderboy_account.update(data)
+    _renderboy_mark_dirty()
+
+
+def renderboy_refresh_account():
+    """Ask /v1/me for the email and credit, off the main thread."""
+    client = renderboy_client()
+    if client.token:
+        _renderboy_ui["refreshed_at"] = time.monotonic()
+        _renderboy_spawn(_renderboy_account_worker, client)
+        _renderboy_wake()
+
+
+def renderboy_refresh_if_stale(clock=time.monotonic):
+    """Reload the credit if the last load is older than RENDERBOY_CREDIT_REFRESH_S.
+    Called by the panel as it draws, so only while it is on screen."""
+    if clock() - _renderboy_ui.get("refreshed_at", float("-inf")) >= RENDERBOY_CREDIT_REFRESH_S:
+        renderboy_refresh_account()
+
+
+def _renderboy_logout_worker(client):
+    client.request("POST", "/v1/logout")
+
+
+def renderboy_disconnect():
+    """Revoke this sign-in on RenderBoy and forget it here, with the renders
+    listed for it. Main thread only."""
+    client = renderboy_client()
+    prefs = _premium_prefs()
+    if client.token and renderboy_token_source() == "preferences":
+        _renderboy_spawn(_renderboy_logout_worker, client)
+    if prefs is not None:
+        prefs.renderboy_token = ""
+        prefs.renderboy_email = ""
+        save_addon_preferences()
+    with _renderboy_lock:
+        _renderboy_account.clear()
+    _renderboy_forget_renders()
+    _renderboy_wake()
+
+
+def renderboy_credit_label():
+    try:
+        return f"${float(_renderboy_account['credit_usd']):,.2f}"
+    except (KeyError, TypeError, ValueError):
+        return ""
+
+
+def renderboy_no_credit():
+    """True when /v1/me said the account has no credit to render with."""
+    credit = _renderboy_account.get("credit_usd")
+    return credit is not None and round(float(credit), 2) <= 0
+
+
+# ------------------------------------------------------------ preparing the file
+
+# Runs in a background Blender (blender -b) on a copy of the open scene, so the
+# person's session and file are never touched.
+RENDERBOY_PREPARE_SCRIPT = r'''
+import bpy, json, re, sys
+args = json.loads(sys.argv[sys.argv.index("--") + 1])
+secret = re.compile(args["secret"], re.IGNORECASE)
+stripped = set()
+for scene in bpy.data.scenes:
+    # Without the add-on loaded, Blender 5 keeps an add-on property's value in
+    # the scene's system properties, older versions among its custom ones.
+    stores = [scene]
+    system = getattr(scene, "bl_system_properties_get", None)
+    if system is not None:
+        try:
+            stores.append(system())
+        except Exception:
+            pass
+    for store in stores:
+        if store is None:
+            continue
+        for name in list(store.keys()):
+            if secret.match(name):
+                del store[name]
+                stripped.add(name)
+# A render RenderBoy sent back and the add-on opened is on screen only: it
+# isn't sent back to be rendered (a video would be refused). One the scene
+# uses (a material, a world, a node tree) stays.
+results = []
+images = getattr(bpy.data, "images", None) or []
+shown = [image for image in images if image.get("blendermcp_renderboy_result")]
+if shown:
+    try:
+        users = bpy.data.user_map(subset=shown)
+    except Exception:
+        users = {}
+    for image in shown:
+        if any(getattr(user, "id_type", "") not in ("SCREEN", "WORKSPACE", "WINDOWMANAGER")
+               for user in users.get(image, ())):
+            continue
+        results.append(image.name)
+        bpy.data.images.remove(image)
+problems = []
+try:
+    bpy.ops.file.pack_all()
+except Exception as e:
+    problems.append("pack: " + str(e).strip())
+try:
+    bpy.ops.ptcache.bake_all(bake=True)
+except Exception as e:
+    problems.append("bake: " + str(e).strip())
+bpy.ops.wm.save_as_mainfile(filepath=args["out"], compress=True, copy=True)
+print("RENDERBOY_PREPARED " + json.dumps({"stripped": sorted(stripped), "results_left_out": results,
+                                         "problems": problems}))
+'''
+
+
+def renderboy_prepare_command(blender, source, out):
+    return [blender, "-b", "--factory-startup", "--disable-autoexec", source,
+            "--python-expr", RENDERBOY_PREPARE_SCRIPT, "--",
+            json.dumps({"out": out, "secret": RENDERBOY_SECRET_PROPERTY})]
+
+
+def renderboy_prepare_blend(blender, source, out, run=None):
+    """Pack, strip the add-on's keys, bake and save `source` to `out` in a
+    background Blender. (report, None) or (None, error)."""
+    import subprocess
+    run = run or subprocess.run
+    try:
+        done = run(renderboy_prepare_command(blender, source, out), capture_output=True, text=True,
+                   timeout=RENDERBOY_PREPARE_TIMEOUT)
+    except Exception as e:
+        return None, renderboy_error("PREPARE_FAILED", f"Couldn't run Blender to pack the scene: {e}",
+                                     "Check that Blender can run from the command line, then try again.")
+    for line in reversed((done.stdout or "").splitlines()):
+        if line.startswith("RENDERBOY_PREPARED "):
+            if osp.isfile(out):
+                return json.loads(line.split(" ", 1)[1]), None
+            break
+    tail = " ".join(((done.stderr or "") + (done.stdout or "")).strip().splitlines()[-3:])
+    return None, renderboy_error("PREPARE_FAILED", f"Blender couldn't pack the scene for rendering. {tail}".strip(),
+                                 "Fix what the message names (open and re-save the .blend if it is damaged), "
+                                 "then render again.")
+
+
+def renderboy_file_digest(path):
+    digest = hashlib.sha256()
+    size = 0
+    with open(path, "rb") as f:
+        for chunk in iter(lambda: f.read(1024 * 1024), b""):
+            digest.update(chunk)
+            size += len(chunk)
+    return digest.hexdigest(), size
+
+
+# ------------------------------------------------------------ upload
+
+class RenderBoyFileSlice:
+    """A byte range of a file, read from disk as it is sent: requests streams
+    any object with read(), and takes Content-Length from len()."""
+
+    def __init__(self, path, offset, size, progress=None):
+        self._file = open(path, "rb")
+        self._file.seek(offset)
+        self._size = size
+        self._left = size
+        self._progress = progress
+
+    def __len__(self):
+        return self._size
+
+    def read(self, amount=-1):
+        if self._left <= 0:
+            return b""
+        amount = self._left if amount is None or amount < 0 else min(amount, self._left)
+        chunk = self._file.read(amount)
+        self._left -= len(chunk)
+        if chunk and self._progress:
+            self._progress(len(chunk))
+        return chunk
+
+    def close(self):
+        self._file.close()
+
+
+def _renderboy_put(http, path, url, size, progress):
+    """PUT the whole file from disk to its presigned link: no token goes with it."""
+    body = RenderBoyFileSlice(path, 0, size, progress)
+    headers = {**RENDERBOY_HEADERS, "Content-Length": str(size)}
+    try:
+        response = http.request("PUT", url, data=body, headers=headers, timeout=RENDERBOY_PUT_TIMEOUT)
+    except Exception:
+        return dict(RENDERBOY_NETWORK_ERROR)
+    finally:
+        body.close()
+    if response.status_code >= 400:
+        error = (_renderboy_json(response) or {}).get("error")
+        if isinstance(error, dict) and error.get("code"):
+            return error
+        return renderboy_error("UPLOAD_FAILED", f"Sending the scene failed (HTTP {response.status_code}).",
+                               "Render again; the upload continues.")
+    return None
+
+
+def _renderboy_upload_error(upload):
+    error = upload.get("error")
+    if isinstance(error, dict) and error.get("code"):
+        return error
+    return renderboy_error("BAD_UPLOAD", "RenderBoy couldn't store the uploaded scene.", "Render again.")
+
+
+def renderboy_upload(client, path, sha256, size, name, progress=None, storing=None, clock=time.monotonic):
+    """Make the account hold the file, by RenderBoy's upload protocol.
+    POST /v1/uploads {sha256, size, name} answers `ready` (held already:
+    nothing to send), or an `upload_url` to PUT the whole file to. After the
+    PUT the same request again starts storing it (`storing`), and
+    GET /v1/uploads/{id}?wait_seconds= waits until it is `ready`, or `failed`
+    with its {code, message, fix}; asked once more, POST /v1/uploads says that
+    failure and forgets the upload. None once the account holds the file,
+    else the error. Only then may the job be created."""
+    request = {"sha256": sha256, "size": size, "name": name}
+    http = client._http()
+    puts = 0
+    deadline = clock() + RENDERBOY_STORE_TIMEOUT
+    while not _renderboy_stop.is_set():
+        answer, error = client.request("POST", "/v1/uploads", request)
+        if error:
+            return error
+        upload = answer.get("upload") if isinstance(answer.get("upload"), dict) else {}
+        state = upload.get("state")
+        if state == "ready":
+            if progress:
+                progress(size)
+            return None
+        if state == "failed":
+            return _renderboy_upload_error(upload)
+        if answer.get("upload_url"):
+            # To send, or sent and not arrived: a fresh link each time.
+            if puts >= RENDERBOY_UPLOAD_ROUNDS:
+                return renderboy_error("UPLOAD_FAILED", "The scene didn't reach RenderBoy after "
+                                       f"{puts} tries.", "Check the internet connection, then render again.")
+            puts += 1
+            sent = {"bytes": 0}
+            if progress:
+                progress(0)
+
+            def moved(n):
+                sent["bytes"] += n
+                if progress:
+                    progress(sent["bytes"])
+
+            error = _renderboy_put(http, path, answer["upload_url"], size, moved)
+            if error and puts >= RENDERBOY_UPLOAD_ROUNDS:
+                return error
+            continue
+        if state != "storing":
+            return renderboy_error("BAD_RESPONSE", f"RenderBoy answered an upload in state {state!r}.",
+                                   "Update the Blender add-on and try again.")
+        # Arrived: RenderBoy is storing it (and checking its SHA-256).
+        if progress:
+            progress(size)
+        if storing:
+            storing()
+        if clock() > deadline:
+            return renderboy_error("UPLOAD_FAILED", "RenderBoy is still storing the scene.",
+                                   "Render again in a few minutes: the file is kept, and isn't sent again.")
+        if not upload.get("id"):
+            _renderboy_stop.wait(2)
+            continue
+        status, error = client.request("GET", f"/v1/uploads/{quote(upload['id'], safe='')}",
+                                       params={"wait_seconds": RENDERBOY_WAIT_SECONDS},
+                                       timeout=(10, RENDERBOY_WAIT_SECONDS + 30))
+        held = ((status or {}).get("upload") or {}) if not error else {}
+        if held.get("state") == "ready":
+            if progress:
+                progress(size)
+            return None
+        if held.get("state") == "failed":
+            # POST /v1/uploads says why, once, and forgets the upload.
+            _again, said = client.request("POST", "/v1/uploads", request)
+            return said or _renderboy_upload_error(held)
+        if error:
+            _renderboy_stop.wait(2)
+        # Still storing, or the wait failed: ask again.
+    return renderboy_error("UPLOAD_FAILED", "The upload was stopped.", "Render again.")
+
+
+# ------------------------------------------------------------ jobs
+
+def _renderboy_remember_job(job, client=None):
+    if isinstance(job, dict) and job.get("job_id") and _renderboy_current(client):
+        with _renderboy_lock:
+            _renderboy_jobs[job["job_id"]] = job
+        _renderboy_mark_dirty()
+
+
+def _renderboy_follow_worker(client, job_id):
+    """Long-poll one job until it ends, keeping its latest answer."""
+    failures = 0
+    try:
+        while not _renderboy_stop.is_set():
+            job, error = client.request("GET", f"/v1/jobs/{quote(job_id, safe='')}",
+                                        params={"wait_seconds": RENDERBOY_WAIT_SECONDS},
+                                        timeout=(10, RENDERBOY_WAIT_SECONDS + 30))
+            if error:
+                if error.get("code") in RENDERBOY_TRANSIENT_ERRORS and failures < 8:
+                    failures += 1
+                    _renderboy_stop.wait(min(30, 2 ** failures))
+                    continue
+                if _renderboy_current(client):
+                    with _renderboy_lock:
+                        _renderboy_job_errors[job_id] = error
+                _renderboy_note_error(error, job_id, client)
+                break
+            failures = 0
+            _renderboy_remember_job(job, client)
+            if job.get("state") in RENDERBOY_FINAL_STATES:
+                # It has been billed: the credit in the panel follows.
+                _renderboy_account_worker(client)
+                break
+    finally:
+        with _renderboy_lock:
+            _renderboy_followers.pop(job_id, None)
+        _renderboy_mark_dirty()
+
+
+def _renderboy_follow(client, job_id):
+    with _renderboy_lock:
+        if job_id in _renderboy_followers:
+            return
+        _renderboy_followers[job_id] = True
+    _renderboy_spawn(_renderboy_follow_worker, client, job_id)
+
+
+def _renderboy_submission_reply(submission):
+    reply = {key: submission.get(key) for key in ("submission", "state", "detail", "bytes_sent", "size")}
+    if submission.get("error"):
+        reply["error"] = submission["error"]
+    if submission.get("job"):
+        reply["job"] = _renderboy_jobs.get(submission["job_id"]) or submission["job"]
+    return reply
+
+
+def _renderboy_machine_refusal(client, body):
+    """RenderBoy's refusal of the machine or memory asked for, or None: asked
+    before the scene is packed and uploaded, so a name or size it doesn't have
+    costs no wait. Anything else that goes wrong is left to creating the job."""
+    asked = {k: body[k] for k in ("machine", "memory_gib") if k in body}
+    if not asked:
+        return None
+    _farm, error = client.request("GET", "/v1/farm", params=asked)
+    return error if error and error.get("code") in ("BAD_REQUEST", "MACHINE_NOT_AVAILABLE") else None
+
+
+def _renderboy_submit_worker(client, submission, blender, source, name, body, workdir):
+    def update(**fields):
+        with _renderboy_lock:
+            submission.update(fields)
+        _renderboy_mark_dirty()
+
+    def fail(error):
+        update(state="failed", error=error)
+        _renderboy_note_error(error, client=client, name=name)
+        if error.get("code") in ("NOT_ENOUGH_CREDIT", "SPEND_LIMIT_TOO_LOW"):
+            _renderboy_account_worker(client)
+
+    try:
+        error = _renderboy_machine_refusal(client, body)
+        if error:
+            return fail(error)
+        prepared = osp.join(workdir, "upload", name)
+        os.makedirs(osp.dirname(prepared), exist_ok=True)
+        report, error = renderboy_prepare_blend(blender, source, prepared)
+        if error:
+            return fail(error)
+        update(stripped=report.get("stripped"), problems=report.get("problems"))
+        sha256, size = renderboy_file_digest(prepared)
+        update(state="uploading", detail="Uploading the packed scene.", size=size, bytes_sent=0)
+        # The job is created only once the account holds the file.
+        error = renderboy_upload(client, prepared, sha256, size, name, progress=lambda n: update(bytes_sent=n),
+                                 storing=lambda: update(state="storing", detail="RenderBoy is storing the scene."))
+        if error:
+            return fail(error)
+        update(state="creating", detail="Creating the job.")
+        job, error = client.request("POST", "/v1/jobs", {**body, "blend_sha256": sha256})
+        if error:
+            return fail(error)
+        _renderboy_remember_job(job, client)
+        update(state="submitted", detail=job.get("detail"), job_id=job["job_id"], job=job)
+        _renderboy_follow(client, job["job_id"])
+    except Exception as e:
+        fail(renderboy_error("SUBMIT_FAILED", f"Couldn't send the render: {e}", "Try again."))
+    finally:
+        shutil.rmtree(workdir, ignore_errors=True)
+
+
+def _renderboy_number(value, kind, name):
+    if value is None or value == "":
+        return None
+    try:
+        number = kind(value)
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a number")
+    if number <= 0:
+        raise ValueError(f"{name} must be more than 0")
+    return number
+
+
+def _renderboy_blend_name():
+    name = osp.basename(getattr(bpy.data, "filepath", "") or "") or "untitled.blend"
+    name = re.sub(r"[/\\\x00-\x1f]", "_", name)[:200]
+    return name if name.lower().endswith(".blend") else name + ".blend"
+
+
+def renderboy_submit(frames=None, gpus=None, max_spend_usd=None, idempotency_key=None, machine=None,
+                     memory_gib=None, max_frame_minutes=None):
+    """Start a render of the open scene. Saves a copy (main thread, quick), then
+    a worker packs, uploads and creates the job. Answers at once with a
+    submission id; renderboy_check says when it has a job id. A refusal shows
+    in the panel too."""
+    reply = _renderboy_start(frames, gpus, max_spend_usd, idempotency_key,
+                             {"machine": machine, "memory_gib": memory_gib, "max_frame_minutes": max_frame_minutes})
+    if reply.get("error") and not reply.get("submission"):
+        _renderboy_note_error(reply["error"], name=_renderboy_blend_name())
+        _renderboy_wake()
+    return reply
+
+
+def _renderboy_start(frames, gpus, max_spend_usd, idempotency_key, options=None):
+    client = renderboy_client()
+    if not client.token:
+        return {"error": dict(RENDERBOY_NOT_CONNECTED)}
+    if tuple(bpy.app.version[:2]) > RENDERBOY_MAX_BLENDER:
+        return {"error": renderboy_error(
+            "BLENDER_TOO_NEW", f"This is Blender {bpy.app.version_string}, and RenderBoy reads files saved by "
+            f"{RENDERBOY_BLENDERS}.", f"Open the scene in {RENDERBOY_BLENDERS} and render it from there.")}
+    if tuple(bpy.app.version[:2]) < RENDERBOY_MIN_BLENDER:
+        return {"error": renderboy_error(
+            "BLENDER_TOO_OLD", f"This is Blender {bpy.app.version_string}, and RenderBoy reads files saved by "
+            f"{RENDERBOY_BLENDERS}: Blender {RENDERBOY_MIN_BLENDER[0]}.{RENDERBOY_MIN_BLENDER[1]} changed how "
+            "materials and lights render, so the farm would not render this scene as it looks here.",
+            f"Open the scene in {RENDERBOY_BLENDERS}, check that it looks right, save it, and render it from there.")}
+    scene = bpy.context.scene
+    if scene.render.engine != "CYCLES":
+        return {"error": renderboy_error(
+            "NOT_CYCLES", f"The scene renders with {scene.render.engine}; RenderBoy renders Cycles only.",
+            "Set the render engine to Cycles (scene.render.engine = \"CYCLES\"), then render again.")}
+    key = str(idempotency_key or uuid.uuid4().hex)
+    if not RENDERBOY_IDEMPOTENCY_KEY.match(key):
+        return {"error": renderboy_error("BAD_REQUEST", "idempotency_key must be 1 to 128 of A-Z a-z 0-9 _ -.",
+                                         "Leave idempotency_key out.")}
+    with _renderboy_lock:
+        known = _renderboy_submissions.get(_renderboy_keys.get(key))
+    if known:
+        # The same call retried: the render it started, never another.
+        return _renderboy_submission_reply(known)
+    # GPUs and the spend limit are the agent's, per render; left out, RenderBoy's
+    # default GPUs, and only the credit limits the spend.
+    try:
+        gpus = _renderboy_number(gpus, int, "gpus")
+        max_spend = _renderboy_number(max_spend_usd, float, "max_spend_usd")
+    except ValueError as e:
+        return {"error": renderboy_error("BAD_REQUEST", str(e), "Correct what the message names.")}
+    body = {"idempotency_key": key}
+    if frames:
+        body["frames"] = str(frames).strip()
+    if gpus:
+        body["gpus"] = gpus
+    if max_spend is not None:
+        # As given: RenderBoy answers a limit under its minimum with its own error.
+        body["max_spend_usd"] = round(max_spend, 6)
+    # The machine, its memory and the time limit of a frame: sent as given, and
+    # only when given, so RenderBoy's defaults and its own refusals apply. Which
+    # machines and sizes there are is RenderBoy's to say: none is named here.
+    for name, value in (options or {}).items():
+        if value is not None and value != "":
+            body[name] = value
+
+    workdir = tempfile.mkdtemp(prefix="renderboy_")
+    source = osp.join(workdir, "scene.blend")
+    try:
+        bpy.ops.wm.save_as_mainfile(filepath=source, copy=True, check_existing=False)
+    except Exception as e:
+        shutil.rmtree(workdir, ignore_errors=True)
+        return {"error": renderboy_error("PREPARE_FAILED", f"Couldn't save a copy of the scene: {e}",
+                                         "Fix what the message names, then render again.")}
+    submission = {
+        "submission": RENDERBOY_SUBMISSION_PREFIX + uuid.uuid4().hex[:16],
+        "state": "preparing",
+        "detail": "Packing the scene in a background Blender.",
+        "bytes_sent": 0,
+        "size": None,
+        "job_id": None,
+        "job": None,
+        "request": {k: v for k, v in body.items() if k != "idempotency_key"},
+        "name": _renderboy_blend_name(),
+    }
+    with _renderboy_lock:
+        _renderboy_submissions[submission["submission"]] = submission
+        _renderboy_keys[key] = submission["submission"]
+        # A new render: the last one's failure is no longer news.
+        _renderboy_last_error.clear()
+    _renderboy_spawn(_renderboy_submit_worker, client, submission, bpy.app.binary_path, source,
+                     submission["name"], body, workdir)
+    _renderboy_wake()
+    return _renderboy_submission_reply(submission)
+
+
+def renderboy_check(job_id=None):
+    """Where a job is, from the latest answer of the thread long-polling it
+    (started here if none is). Never waits. Takes a submission id too, while
+    its upload runs."""
+    job_id = str(job_id or "")
+    if job_id.startswith(RENDERBOY_SUBMISSION_PREFIX):
+        submission = _renderboy_submissions.get(job_id)
+        if submission is None:
+            return {"error": renderboy_error(
+                "NOT_FOUND", "This Blender session has no such render.",
+                "Blender may have restarted before the upload finished: start the render again.")}
+        if submission.get("error") or not submission.get("job_id"):
+            return _renderboy_submission_reply(submission)
+        job_id = submission["job_id"]
+    if not RENDERBOY_JOB_ID.match(job_id):
+        return {"error": renderboy_error("BAD_REQUEST", "job_id must look like job_7Lx2qPe9.",
+                                         "Pass the job handle render_cloud answered.")}
+    client = renderboy_client()
+    if not client.token:
+        return {"error": dict(RENDERBOY_NOT_CONNECTED)}
+    with _renderboy_lock:
+        if job_id in _renderboy_resuming:
+            # RenderBoy hasn't answered the resume yet: the job it had ended is old news.
+            return {"job": None, "detail": "Resuming the render."}
+        error = _renderboy_job_errors.pop(job_id, None)
+        job = _renderboy_jobs.get(job_id)
+    if error:
+        return {"error": error}
+    if not job or job.get("state") not in RENDERBOY_FINAL_STATES:
+        _renderboy_follow(client, job_id)
+        _renderboy_wake()
+    return {"job": job}
+
+
+def _renderboy_cancel_worker(client, job_id):
+    job, error = client.request("POST", f"/v1/jobs/{quote(job_id, safe='')}/cancel")
+    if error:
+        with _renderboy_lock:
+            _renderboy_job_errors[job_id] = error
+        _renderboy_note_error(error, job_id, client)
+    else:
+        _renderboy_remember_job(job, client)
+        _renderboy_follow(client, job_id)
+    _renderboy_mark_dirty()
+
+
+def renderboy_cancel(job_id):
+    """Ask RenderBoy to stop a job (the panel's Cancel), on a worker. None, or an error."""
+    job_id = str(job_id or "")
+    if not RENDERBOY_JOB_ID.match(job_id):
+        return renderboy_error("BAD_REQUEST", "job_id must look like job_7Lx2qPe9.", "Cancel it on its job page.")
+    client = renderboy_client()
+    if not client.token:
+        return dict(RENDERBOY_NOT_CONNECTED)
+    _renderboy_spawn(_renderboy_cancel_worker, client, job_id)
+    _renderboy_wake()
+    return None
+
+
+def _renderboy_resume_worker(client, job_id, body):
+    job, error = client.request("POST", f"/v1/jobs/{quote(job_id, safe='')}/resume", body)
+    if not error:
+        # Kept before the resume counts as answered, so a check never sees the old ending.
+        _renderboy_remember_job(job, client)
+    with _renderboy_lock:
+        if error:
+            # Relayed to the agent as RenderBoy said it; the job's row stays as it was.
+            _renderboy_job_errors[job_id] = error
+        else:
+            # Its frames stored since are fetched when it ends, the ones on disk kept.
+            fetch = _renderboy_fetches.get(job_id)
+            if fetch is not None:
+                fetch["stale"] = True
+            if _renderboy_last_error.get("job_id") == job_id:
+                _renderboy_last_error.clear()
+        _renderboy_resuming.discard(job_id)
+    if not error:
+        _renderboy_follow(client, job_id)
+    _renderboy_mark_dirty()
+
+
+def renderboy_resume(job_id=None, max_spend_usd=None, gpus=None, max_frame_minutes=None):
+    """Ask RenderBoy to resume a job that stopped (POST /v1/jobs/{id}/resume),
+    on a worker: it renders only the frames the job hasn't stored, from the
+    scene it was given. Answers at once; renderboy_check follows it, and says
+    RenderBoy's refusal if it refused."""
+    job_id = str(job_id or "")
+    if job_id.startswith(RENDERBOY_SUBMISSION_PREFIX):
+        job_id = (_renderboy_submissions.get(job_id) or {}).get("job_id") or job_id
+    if not RENDERBOY_JOB_ID.match(job_id):
+        return {"error": renderboy_error("BAD_REQUEST", "job_id must look like job_7Lx2qPe9.",
+                                         "Pass the job handle render_cloud answered.")}
+    client = renderboy_client()
+    if not client.token:
+        return {"error": dict(RENDERBOY_NOT_CONNECTED)}
+    try:
+        gpus = _renderboy_number(gpus, int, "gpus")
+        max_spend = _renderboy_number(max_spend_usd, float, "max_spend_usd")
+    except ValueError as e:
+        return {"error": renderboy_error("BAD_REQUEST", str(e), "Correct what the message names.")}
+    body = {}
+    if max_spend is not None:
+        body["max_spend_usd"] = round(max_spend, 6)
+    if gpus:
+        body["gpus"] = gpus
+    if max_frame_minutes is not None and max_frame_minutes != "":
+        body["max_frame_minutes"] = max_frame_minutes
+    with _renderboy_lock:
+        _renderboy_job_errors.pop(job_id, None)
+        _renderboy_resuming.add(job_id)
+    _renderboy_spawn(_renderboy_resume_worker, client, job_id, body)
+    _renderboy_wake()
+    return {"job_id": job_id, "resuming": True}
+
+
+def renderboy_output_dir(job_id):
+    """(folder, temporary): renders/<job id> next to the saved .blend, or a
+    temporary folder while the .blend has never been saved."""
+    blend = getattr(bpy.data, "filepath", "")
+    if blend:
+        return osp.join(osp.dirname(blend), "renders", job_id), False
+    return osp.join(tempfile.gettempdir(), "mcp-for-blender", "renders", job_id), True
+
+
+def _renderboy_target(folder, name):
+    """Where a file named by RenderBoy goes, kept inside `folder`."""
+    path = osp.normpath(osp.join(folder, *[part for part in str(name).split("/") if part not in ("", ".", "..")]))
+    if not path.startswith(osp.normpath(folder) + os.sep):
+        raise ValueError(f"unsafe file name {name!r}")
+    return path
+
+
+def renderboy_job_files(items, job):
+    """(name, url, size) of every file of a job: each frame and the files its
+    compositor wrote, then the video and the contact sheet once made."""
+    files = []
+    for item in items:
+        files.append((item["name"], item["url"], item.get("size")))
+        for extra in item.get("files") or []:
+            files.append((extra["name"], extra["url"], extra.get("size")))
+    if job.get("video_url"):
+        files.append(("video.mp4", job["video_url"], None))
+    if job.get("contact_sheet_url"):
+        files.append(("contact_sheet.png", job["contact_sheet_url"], None))
+    return files
+
+
+# RenderBoy serves each connection slowly (tens of KB/s at times) while several
+# at once add up, so files come down in parallel. A stalled stream gives up
+# after a minute; the next render_cloud(job=...) resumes the partial file.
+RENDERBOY_DOWNLOADS_AT_ONCE = 4
+RENDERBOY_DOWNLOAD_TIMEOUT = (10, 60)
+
+
+def _renderboy_download(http, url, path, size, moved=None):
+    """Download one file to `path`, resuming the .part an earlier try left.
+    `moved(n)` is told the bytes as they arrive, those already on disk first."""
+    if size and osp.isfile(path) and osp.getsize(path) == size:
+        if moved:
+            moved(size)
+        return
+    os.makedirs(osp.dirname(path), exist_ok=True)
+    partial = path + ".part"
+    have = osp.getsize(partial) if osp.isfile(partial) else 0
+    if size and have > size:
+        have = 0
+    # The links are signed: no token goes with them.
+    headers = dict(RENDERBOY_HEADERS)
+    if have:
+        headers["Range"] = f"bytes={have}-"
+    response = http.request("GET", url, headers=headers, stream=True, timeout=RENDERBOY_DOWNLOAD_TIMEOUT)
+    if response.status_code == 416 and size and have == size:
+        # The partial file was whole already.
+        os.replace(partial, path)
+        if moved:
+            moved(size)
+        return
+    if response.status_code >= 400:
+        raise RuntimeError(f"HTTP {response.status_code} for {osp.basename(path)}")
+    if response.status_code != 206:
+        have = 0  # the whole file came, not the rest of it
+    if moved and have:
+        moved(have)
+    with open(partial, "ab" if have else "wb") as f:
+        for chunk in response.iter_content(chunk_size=256 * 1024):
+            if _renderboy_stop.is_set():
+                raise RuntimeError("the add-on was stopped")
+            f.write(chunk)
+            if moved:
+                moved(len(chunk))
+    if size and osp.getsize(partial) != size:
+        raise RuntimeError(f"{osp.basename(path)} came down incomplete")
+    os.replace(partial, path)
+
+
+def _renderboy_fetch_worker(client, job_id, fetch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    def update(**fields):
+        with _renderboy_lock:
+            fetch.update(fields)
+        _renderboy_mark_dirty()
+
+    items, after, job = [], 0, None
+    while True:
+        page, error = client.request("GET", f"/v1/jobs/{quote(job_id, safe='')}/frames", params={"after": after})
+        if error:
+            _renderboy_note_error(error, job_id, client)
+            return update(state="failed", error=error)
+        job = page.get("job") or {}
+        items.extend(page.get("items") or [])
+        after = page.get("next", after)
+        if not page.get("more"):
+            break
+    _renderboy_remember_job(job, client)
+    files = renderboy_job_files(items, job)
+    update(job=job, total=len(files), done=0, bytes_done=0,
+           bytes_total=sum(size or 0 for _name, _url, size in files) or None)
+    http = client._http()
+
+    def moved(n):
+        with _renderboy_lock:
+            fetch["bytes_done"] = (fetch.get("bytes_done") or 0) + n
+        _renderboy_mark_dirty()
+
+    def one(file):
+        name, url, size = file
+        path = _renderboy_target(fetch["folder"], name)
+        # Progress counts the files whose size RenderBoy gave, so it never passes the total.
+        _renderboy_download(http, url, path, size, moved if size else None)
+        with _renderboy_lock:
+            fetch["done"] = (fetch.get("done") or 0) + 1
+        _renderboy_mark_dirty()
+        return path
+
+    try:
+        with ThreadPoolExecutor(max_workers=RENDERBOY_DOWNLOADS_AT_ONCE) as pool:
+            paths = list(pool.map(one, files))
+    except Exception as e:
+        error = renderboy_error("DOWNLOAD_FAILED", f"Couldn't download the render: {e}",
+                                "Call render_cloud(job=...) again: it resumes, and files already "
+                                "downloaded are kept.")
+        _renderboy_note_error(error, job_id, client)
+        return update(state="failed", error=error)
+    update(state="done", files=paths)
+
+
+def _renderboy_fetch_reply(fetch):
+    reply = {key: fetch.get(key) for key in ("state", "folder", "temporary", "done", "total", "bytes_done",
+                                             "bytes_total")}
+    for key in ("error", "files", "opened", "on_screen"):
+        if fetch.get(key):
+            reply[key] = fetch[key]
+    if fetch.get("job"):
+        reply["job"] = fetch["job"]
+    return reply
+
+
+def _renderboy_image_area(wm):
+    """An Image Editor already on screen, to show a finished render in: the
+    person's layout is never changed. (window, area), or (None, None)."""
+    for window in wm.windows:
+        for area in window.screen.areas:
+            if area.type == "IMAGE_EDITOR":
+                return window, area
+    return None, None
+
+
+def _renderboy_fit_view(window, area, tries=30):
+    """Fit the image to the editor, as Home does, once the area has been drawn
+    (a just switched area has no size before), from a timer."""
+    left = [tries]
+
+    def fit():
+        left[0] -= 1
+        try:
+            if left[0] < 0 or area.type != "IMAGE_EDITOR":
+                return None
+            region = next((r for r in area.regions if r.type == "WINDOW"), None)
+            if region is None or region.width <= 1:
+                return 0.1
+            with bpy.context.temp_override(window=window, area=area, region=region):
+                bpy.ops.image.view_all(fit_view=True)
+        except Exception:
+            return 0.1 if left[0] > 0 else None
+        return None
+
+    with suppress(Exception):
+        bpy.app.timers.register(fit, first_interval=0.1)
+
+
+def _renderboy_show(path):
+    """Load an image or a video into Blender, and show it fitted in an Image
+    Editor if one is open. Main thread only. True when it is on screen."""
+    image = bpy.data.images.load(path, check_existing=True)
+    # Shown, not part of the scene: the next render leaves it out.
+    image["blendermcp_renderboy_result"] = True
+    window, area = _renderboy_image_area(bpy.context.window_manager)
+    if area is None:
+        return False
+    area.spaces.active.image = image
+    area.tag_redraw()
+    _renderboy_fit_view(window, area)
+    return True
+
+
+def renderboy_shown_file(files):
+    """What opens when a render has come down: the video, else its first frame."""
+    def plain_frame(path):
+        path = path.replace(os.sep, "/")
+        return "/frames/" in path and "/passes/" not in path
+
+    video = next((p for p in files if p.endswith(".mp4")), None)
+    frames = sorted((p for p in files if plain_frame(p)),
+                    key=lambda p: [int(t) if t.isdigit() else t for t in re.split(r"(\d+)", osp.basename(p))])
+    return video or (frames[0] if frames else None)
+
+
+def renderboy_fetch(job_id=None):
+    """Download every file of a job into renders/<job id>/ next to the .blend,
+    on a worker thread. Each call says how far it got; the one that sees it
+    finish loads the video, or else the first frame, into Blender."""
+    job_id = str(job_id or "")
+    if job_id.startswith(RENDERBOY_SUBMISSION_PREFIX):
+        job_id = (_renderboy_submissions.get(job_id) or {}).get("job_id") or job_id
+    if not RENDERBOY_JOB_ID.match(job_id):
+        return {"error": renderboy_error("BAD_REQUEST", "job_id must look like job_7Lx2qPe9.",
+                                         "Pass the job handle render_cloud answered.")}
+    client = renderboy_client()
+    if not client.token:
+        return {"error": dict(RENDERBOY_NOT_CONNECTED)}
+    with _renderboy_lock:
+        fetch = _renderboy_fetches.get(job_id)
+    # A download already reported is done again when it failed, or when the
+    # job had not ended then, and any finished one once the job was resumed:
+    # frames stored since are fetched, the ones on disk kept.
+    again = fetch is not None and fetch["state"] != "downloading" and (
+        fetch.get("stale") or fetch.get("reported") and (
+            fetch["state"] == "failed" or (fetch.get("job") or {}).get("state") not in RENDERBOY_FINAL_STATES))
+    if fetch is None or again:
+        folder, temporary = renderboy_output_dir(job_id)
+        fetch = {"state": "downloading", "folder": folder, "temporary": temporary, "done": 0, "total": None}
+        with _renderboy_lock:
+            _renderboy_fetches[job_id] = fetch
+        _renderboy_spawn(_renderboy_fetch_worker, client, job_id, fetch)
+        _renderboy_wake()
+    if fetch["state"] == "failed":
+        fetch["reported"] = True
+    elif fetch["state"] == "done" and not fetch.get("reported"):
+        fetch["reported"] = True
+        files = fetch.get("files") or []
+        shown = renderboy_shown_file(files)
+        fetch["opened"] = None
+        if shown:
+            try:
+                fetch["on_screen"] = _renderboy_show(shown)
+                fetch["opened"] = shown
+            except Exception as e:
+                print(f"BlenderMCP: couldn't open {shown}: {e}")
+    return _renderboy_fetch_reply(fetch)
+
+
+def get_renderboy_status():
+    """Whether render_cloud can run: ticked, connected, and the defaults."""
+    scene = bpy.context.scene
+    if not renderboy_enabled():
+        return {"enabled": False, "message": (
+            "RenderBoy is switched off. In the MCP for Blender sidebar in Blender (press N in the 3D Viewport), "
+            "tick RenderBoy under Cloud Rendering and click Connect RenderBoy.")}
+    if not renderboy_token():
+        return {"enabled": False, "message": (
+            "RenderBoy is ticked but not connected. In the MCP for Blender sidebar, click Connect RenderBoy "
+            "and approve the code in the browser.")}
+    status = {
+        "enabled": True,
+        "message": "RenderBoy is connected.",
+        "blender_supported": RENDERBOY_MIN_BLENDER <= tuple(bpy.app.version[:2]) <= RENDERBOY_MAX_BLENDER,
+        # Said by the add-on, not the server, which may be older or newer than it.
+        "blenders": RENDERBOY_BLENDERS,
+        "engine": scene.render.engine,
+    }
+    if _renderboy_account.get("email"):
+        status["account"] = _renderboy_account["email"]
+    if _renderboy_account.get("credit_usd") is not None:
+        status["credit_usd"] = _renderboy_account["credit_usd"]
+    return status
+
+
+def renderboy_handlers():
+    """The socket commands, registered only while RenderBoy is ticked."""
+    return {
+        "renderboy_submit": renderboy_submit,
+        "renderboy_check": renderboy_check,
+        "renderboy_fetch": renderboy_fetch,
+        "renderboy_resume": renderboy_resume,
+    }
+
+
+def renderboy_shutdown():
+    """Stop every RenderBoy thread and timer (add-on disabled). Main thread only."""
+    global _renderboy_login
+    _renderboy_stop.set()
+    if _renderboy_login is not None:
+        _renderboy_login.cancel()
+        _renderboy_login = None
+    with suppress(Exception):
+        if bpy.app.timers.is_registered(_renderboy_timer):
+            bpy.app.timers.unregister(_renderboy_timer)
+
+
+# An upload's progress, as short as the row says it.
+RENDERBOY_PREPARING = {"preparing": "Preparing", "storing": "Storing", "creating": "Starting"}
+RENDERBOY_JOB_ICONS = {"queued": 'TIME', "preparing": 'TIME', "stopping": 'PAUSE', "done": 'CHECKMARK',
+                       "cancelled": 'CANCEL', "failed": 'ERROR'}
+# A failure that is the render stopping at a limit says which.
+RENDERBOY_STOPPED = {"SPEND_LIMIT_REACHED": "Spend limit", "OUT_OF_CREDIT": "No credit"}
+
+
+def renderboy_render_line(job, error=None):
+    """A render's row: (name, status, reason, icon). The status, on the right,
+    is the shortest word for where it is ("Starting", "12/240" while rendering,
+    "Done", "Failed"...); `reason` is a failure's message, else None."""
+    name = job.get("blend_name") or job.get("name") or "scene.blend"
+    state = job.get("state") or ""
+    if error is None and state == "failed" and isinstance(job.get("error"), dict):
+        error = job["error"]
+    if error:
+        reason = str(error.get("message") or error.get("code") or "Unknown error")
+        # "castle.blend uses what…": the row names the file already.
+        if reason.startswith(name + " "):
+            reason = reason[len(name) + 1:]
+            reason = reason[:1].upper() + reason[1:]
+        return name, RENDERBOY_STOPPED.get(error.get("code"), "Failed"), reason, 'ERROR'
+    if state in ("rendering", "finishing") and job.get("frames_total"):
+        status = f"{job.get('frames_done') or 0}/{job['frames_total']}"
+    elif state in ("", "queued", "preparing"):
+        status = "Starting"
+    else:
+        status = state.capitalize()
+    return name, status, None, RENDERBOY_JOB_ICONS.get(state, 'RENDER_ANIMATION')
+
+
+def _renderboy_draw_row(col, name, status, icon, reason=None, page_url="", cancel_job=""):
+    """One row: the file's name on the left, the status on the right, then the
+    job page and Cancel buttons; a failure's reason in red underneath."""
+    row = col.row(align=True)
+    row.label(text=name, icon=icon)
+    right = row.row(align=True)
+    right.alignment = 'RIGHT'
+    sub = right.row(align=True)
+    sub.alert = reason is not None
+    sub.label(text=status)
+    if page_url:
+        right.operator("wm.url_open", text="", icon='URL').url = renderboy_site_link(page_url)
+    if cancel_job:
+        right.operator("blendermcp.renderboy_cancel_job", text="", icon='CANCEL').job_id = cancel_job
+    if reason is not None:
+        line = col.row(align=True)
+        line.alert = True
+        line.label(text=reason)
+
+
+def _renderboy_draw_job(col, job, error=None):
+    """A render in one row, with icon buttons for its job page and, while it
+    runs, Cancel."""
+    state = job.get("state") or ""
+    name, status, reason, icon = renderboy_render_line(job, error)
+    cancel = state not in RENDERBOY_FINAL_STATES and state != "stopping" and job.get("job_id")
+    _renderboy_draw_row(col, name, status, icon, reason, job.get("page_url") or "", cancel or "")
+
+
+def renderboy_upload_status(submission):
+    """An upload's status, as its row says it: "Uploading 45%", "Storing"..."""
+    sent, size, state = submission.get("bytes_sent") or 0, submission.get("size"), submission.get("state")
+    if state == "uploading" and size:
+        return f"Uploading {sent * 100 // size}%"
+    return RENDERBOY_PREPARING.get(state, "Preparing")
+
+
+def renderboy_draw_panel(layout, scene, prefs):
+    """The RenderBoy box under Cloud Rendering: a checkbox row like the other
+    providers' with the credit on its right, then the render, then Add credit
+    and Disconnect."""
+    if prefs is None:
+        return
+    ticked = bool(getattr(prefs, "use_renderboy", False))
+    login = _renderboy_login
+    source = renderboy_token_source()
+    signing_in = login is not None and not login.finished
+    connected = ticked and not signing_in and source and not _renderboy_account.get("signed_out")
+    box = layout.box()
+    row = box.row()
+    row.prop(prefs, "use_renderboy", text="")
+    row.label(text="RenderBoy", icon='RENDER_ANIMATION')
+    if connected:
+        # The credit, loaded again when the panel is shown and it is a minute old.
+        with suppress(Exception):
+            renderboy_refresh_if_stale()
+        with _renderboy_lock:
+            refused = (_renderboy_last_error.get("error") or {}).get("code") == "NOT_ENOUGH_CREDIT"
+        credit = renderboy_credit_label()
+        right = row.row()
+        right.alignment = 'RIGHT'
+        if renderboy_no_credit():
+            right.alert = True
+            right.label(text="No credit", icon='ERROR')
+        elif credit:
+            right.alert = refused
+            right.label(text=credit)
+    if not ticked:
+        return
+    col = box.column(align=True)
+    if signing_in:
+        if login.user_code:
+            col.label(text="Approve this code in your browser:")
+            code = col.box().row()
+            code.alignment = 'CENTER'
+            code.scale_y = 2.0
+            code.label(text=" ".join(login.user_code))
+        else:
+            col.label(text="Starting sign-in...", icon='TIME')
+        row = col.row(align=True)
+        row.scale_y = 0.9
+        if login.link:
+            row.operator("wm.url_open", text="Open link again", icon='URL').url = login.link
+        row.operator("blendermcp.renderboy_cancel_connect", text="Cancel", icon='X')
+        return
+    if not connected:
+        if _renderboy_account.get("signed_out"):
+            col.label(text="Disconnected. Connect again.", icon='ERROR')
+        elif login is not None and login.message and login.state != "cancelled":
+            col.label(text=login.message, icon='INFO')
+        col.operator("blendermcp.renderboy_connect", text="Connect RenderBoy", icon='LINKED')
+        return
+
+    with _renderboy_lock:
+        last = dict(_renderboy_last_error)
+        jobs = sorted(_renderboy_jobs.values(), key=lambda j: j.get("created_at") or "", reverse=True)
+        preparing = [dict(s) for s in _renderboy_submissions.values()
+                     if s.get("state") in ("preparing", "uploading", "storing", "creating")]
+    error = last.get("error") or {}
+
+    # The current render, else the last one's result.
+    running = [j for j in jobs if j.get("state") not in RENDERBOY_FINAL_STATES]
+    if preparing or running:
+        col.separator()
+        for submission in preparing:
+            _renderboy_draw_row(col, submission.get("name") or "scene.blend", renderboy_upload_status(submission),
+                                'EXPORT')
+        for job in running:
+            _renderboy_draw_job(col, job, error if last.get("job_id") == job.get("job_id") else None)
+    elif error:
+        col.separator()
+        job = next((j for j in jobs if j.get("job_id") == last.get("job_id")), None)
+        if job:
+            _renderboy_draw_job(col, job, error)
+        else:
+            name, status, reason, icon = renderboy_render_line({"name": last.get("name")}, error)
+            _renderboy_draw_row(col, name, status, icon, reason)
+    elif jobs:
+        col.separator()
+        _renderboy_draw_job(col, jobs[0])
+
+    # At the bottom of the box: Add credit and Disconnect.
+    col.separator()
+    row = col.row(align=True)
+    row.operator("wm.url_open", text="Add credit", icon='ADD').url = \
+        renderboy_site_link(_renderboy_account.get("add_credit_url") or RENDERBOY_CREDIT_URL)
+    if source == "preferences":
+        row.operator("blendermcp.renderboy_disconnect", text="Disconnect", icon='UNLINKED')
+
+
+class BLENDERMCP_OT_RenderBoyConnect(bpy.types.Operator):
+    bl_idname = "blendermcp.renderboy_connect"
+    bl_label = "Connect RenderBoy"
+    bl_description = ("Connect RenderBoy: approve this Blender in your browser, so the AI can render this scene "
+                      "with Cycles on cloud GPUs, paid from your RenderBoy credit")
+
+    def execute(self, context):
+        with _renderboy_lock:
+            _renderboy_account.pop("signed_out", None)
+        renderboy_start_login()
+        return {'FINISHED'}
+
+
+class BLENDERMCP_OT_RenderBoyCancelConnect(bpy.types.Operator):
+    bl_idname = "blendermcp.renderboy_cancel_connect"
+    bl_label = "Cancel"
+    bl_description = "Stop waiting for the sign-in"
+
+    def execute(self, context):
+        if _renderboy_login is not None:
+            _renderboy_login.cancel()
+        _renderboy_mark_dirty()
+        return {'FINISHED'}
+
+
+class BLENDERMCP_OT_RenderBoyDisconnect(bpy.types.Operator):
+    bl_idname = "blendermcp.renderboy_disconnect"
+    bl_label = "Disconnect RenderBoy"
+    bl_description = "Sign this Blender out of RenderBoy and forget its token"
+
+    def execute(self, context):
+        renderboy_disconnect()
+        self.report({'INFO'}, "Disconnected from RenderBoy.")
+        return {'FINISHED'}
+
+
+class BLENDERMCP_OT_RenderBoyCancelJob(bpy.types.Operator):
+    bl_idname = "blendermcp.renderboy_cancel_job"
+    bl_label = "Cancel Render"
+    bl_description = "Stop this render. Frames already rendered are kept, and the time its GPUs ran is billed"
+    bl_options = {'INTERNAL'}
+
+    job_id: bpy.props.StringProperty()
+
+    def invoke(self, context, event):
+        return context.window_manager.invoke_confirm(self, event)
+
+    def execute(self, context):
+        error = renderboy_cancel(self.job_id)
+        if error:
+            self.report({'ERROR'}, error["message"])
+            return {'CANCELLED'}
+        return {'FINISHED'}
+
+
+RENDERBOY_CLASSES = (
+    BLENDERMCP_OT_RenderBoyConnect,
+    BLENDERMCP_OT_RenderBoyCancelConnect,
+    BLENDERMCP_OT_RenderBoyDisconnect,
+    BLENDERMCP_OT_RenderBoyCancelJob,
+)
+#endregion
+
+# The sidebar's menus. Module-level so the migration below can turn the number
+# an older .blend stored back into an identifier.
+HYPER3D_MODE_ITEMS = [
+    ("MAIN_SITE", "hyper3d.ai", "hyper3d.ai"),
+    ("FAL_AI", "fal.ai", "fal.ai"),
+]
+HUNYUAN3D_MODE_ITEMS = [
+    ("LOCAL_API", "local api", "local api"),
+    ("OFFICIAL_API", "official api", "official api"),
+]
+TRIPO_MODEL_ITEMS = [(ident, label, f"{label} model", TRIPO_MODEL_NUMBERS[ident])
+                     for ident, label in TRIPO_MODELS.items()]
+MESHY_MODEL_ITEMS = [(ident, label, f"{label} model", MESHY_MODEL_NUMBERS[ident])
+                     for ident, label in MESHY_MODELS.items()]
+FAL_IMAGE_MODEL_ITEMS = [(ident, label, f"{label} on fal.ai") for ident, (label, _t, _e) in FAL_IMAGE_MODELS.items()]
+FAL_VIDEO_RESOLUTION_ITEMS = [(res, res, f"{res}; through Premium, {credits} credits per video")
+                              for res, credits in PREMIUM_VIDEO_CREDITS.items()]
+
 
 # Blender Addon Preferences
 class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
@@ -6942,7 +10257,7 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
     )
     generation_source: bpy.props.EnumProperty(
         name="Generation Source",
-        description="Where 3D model generation runs",
+        description="Where 3D model, image and video generation runs",
         items=[
             ("BYOK", "Your own API keys",
              "Use your own Hyper3D, fal.ai, Tripo, Meshy, World Labs or Tencent Cloud keys"),
@@ -6964,10 +10279,10 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
     )
     premium_default_quality: bpy.props.EnumProperty(
         name="Default Quality",
-        description="Quality Claude uses unless you ask for another. High uses a high-quality generation",
+        description="Quality Claude uses unless you ask for another. High costs more credits",
         items=[
-            ("standard", "Standard", "Uses a standard generation"),
-            ("high", "High", "More detail; uses a high-quality generation (Pro)"),
+            ("standard", "Standard", "Fewer credits"),
+            ("high", "High", "More detail; costs more credits"),
         ],
         default="standard",
     )
@@ -6990,10 +10305,176 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
         default=""
     )
     worldlabs_api_key: bpy.props.StringProperty(
-        name="World Labs API Key",
+        name="World Labs Atlas API Key",
         subtype="PASSWORD",
-        description="Persistent World Labs API Key",
+        description="Persistent World Labs Atlas API Key",
         default=""
+    )
+    fal_api_key: bpy.props.StringProperty(
+        name="fal.ai API Key",
+        subtype="PASSWORD",
+        description="Persistent fal.ai API Key, for image (Nano Banana) and video (H3) generation",
+        default=""
+    )
+    # RenderBoy: the switch and the sign-in, kept here, not on a Scene: they
+    # hold for every file, and the token is never saved inside a .blend.
+    use_renderboy: bpy.props.BoolProperty(
+        name="Use RenderBoy",
+        description="Let the AI render the open scene with Cycles on RenderBoy's cloud GPUs, paid from your "
+                    "RenderBoy credit",
+        default=False,
+    )
+    renderboy_token: bpy.props.StringProperty(
+        name="RenderBoy Token",
+        subtype="PASSWORD",
+        description="Set by Connect RenderBoy in the sidebar",
+        default=""
+    )
+    renderboy_email: bpy.props.StringProperty(
+        name="RenderBoy Account",
+        description="The RenderBoy account this Blender is connected to",
+        default=""
+    )
+
+    # The sidebar's settings. They used to be saved in each .blend, so opening
+    # another file switched providers off behind the user's back.
+    port: IntProperty(
+        name="Port",
+        description="Port for the MCP for Blender server",
+        default=9876,
+        min=1024,
+        max=65535
+    )
+    auto_start_server: bpy.props.BoolProperty(
+        name="Auto-Start Server",
+        description="Automatically start the MCP server when Blender loads",
+        default=True
+    )
+    use_polyhaven: bpy.props.BoolProperty(
+        name="Use Poly Haven",
+        description="Enable Poly Haven asset integration",
+        default=False
+    )
+    use_hyper3d: bpy.props.BoolProperty(
+        name="Use Hyper3D Rodin",
+        description="Enable Hyper3D Rodin generatino integration",
+        default=False
+    )
+    hyper3d_mode: bpy.props.EnumProperty(
+        name="Rodin Mode",
+        description="Choose the platform used to call Rodin APIs",
+        items=HYPER3D_MODE_ITEMS,
+        default="MAIN_SITE"
+    )
+    use_hunyuan3d: bpy.props.BoolProperty(
+        name="Use Hunyuan 3D",
+        description="Enable Hunyuan asset integration",
+        default=False
+    )
+    hunyuan3d_mode: bpy.props.EnumProperty(
+        name="Hunyuan3D Mode",
+        description="Choose a local or official APIs",
+        items=HUNYUAN3D_MODE_ITEMS,
+        default="LOCAL_API"
+    )
+    hunyuan3d_intl_pro: bpy.props.BoolProperty(
+        name="International (Pro)",
+        description="Use the Tencent Cloud International 'Hunyuan-to-3D (Professional)' service "
+                    "(hunyuan API, region ap-singapore, PBR enabled). Enable this when your SecretId/"
+                    "SecretKey come from tencentcloud.com; leave it off for mainland AI3D 3.0 accounts",
+        default=False
+    )
+    hunyuan3d_octree_resolution: bpy.props.IntProperty(
+        name="Octree Resolution",
+        description="Octree resolution for the 3D generation",
+        default=256,
+        min=128,
+        max=512,
+    )
+    hunyuan3d_num_inference_steps: bpy.props.IntProperty(
+        name="Number of Inference Steps",
+        description="Number of inference steps for the 3D generation",
+        default=20,
+        min=20,
+        max=50,
+    )
+    hunyuan3d_guidance_scale: bpy.props.FloatProperty(
+        name="Guidance Scale",
+        description="Guidance scale for the 3D generation",
+        default=5.5,
+        min=1.0,
+        max=10.0,
+    )
+    hunyuan3d_texture: bpy.props.BoolProperty(
+        name="Generate Texture",
+        description="Whether to generate texture for the 3D model",
+        default=False,
+    )
+    use_sketchfab: bpy.props.BoolProperty(
+        name="Use Sketchfab",
+        description="Enable Sketchfab asset integration",
+        default=False
+    )
+    use_tripo: bpy.props.BoolProperty(
+        name="Use Tripo",
+        description="Enable Tripo model generation",
+        default=False,
+    )
+    tripo_model: bpy.props.EnumProperty(
+        name="Tripo Model",
+        description="Tripo model used for each generation",
+        items=TRIPO_MODEL_ITEMS,
+        default=TRIPO_DEFAULT_MODEL,
+    )
+    use_meshy: bpy.props.BoolProperty(
+        name="Use Meshy",
+        description="Enable Meshy model generation",
+        default=False,
+    )
+    meshy_model: bpy.props.EnumProperty(
+        name="Meshy Model",
+        description="Meshy model used for each generation",
+        items=MESHY_MODEL_ITEMS,
+        default=MESHY_DEFAULT_MODEL,
+    )
+    use_worldlabs: bpy.props.BoolProperty(
+        name="Use World Labs Atlas",
+        description="Enable World Labs Atlas world generation (needs Blender 5.3 or newer)",
+        default=False,
+    )
+    use_fal_image: bpy.props.BoolProperty(
+        name="Use image generation",
+        description="Let the AI generate images with Nano Banana (fal.ai), saved as files",
+        default=False,
+    )
+    use_fal_video: bpy.props.BoolProperty(
+        name="Use video generation",
+        description="Let the AI turn the camera's animation into a video with MiniMax H3 (fal.ai), saved as a file",
+        default=False,
+    )
+    fal_image_model: bpy.props.EnumProperty(
+        name="Image Model",
+        description="Nano Banana model used for each image on your own fal.ai key",
+        items=FAL_IMAGE_MODEL_ITEMS,
+        default=FAL_IMAGE_DEFAULT_MODEL,
+    )
+    fal_video_resolution: bpy.props.EnumProperty(
+        name="Video Resolution",
+        description="Resolution of generated videos unless the AI is asked for another. Higher costs more",
+        items=FAL_VIDEO_RESOLUTION_ITEMS,
+        default=FAL_VIDEO_DEFAULT_RESOLUTION,
+    )
+    use_polypizza: bpy.props.BoolProperty(
+        name="Use Poly Pizza",
+        description="Enable Poly Pizza asset integration",
+        default=False
+    )
+    # Set once the sidebar settings of an older version's scenes were copied
+    # here, so a later file can't overwrite what the user has chosen since.
+    settings_migrated: bpy.props.BoolProperty(
+        name="Settings Migrated",
+        default=False,
+        options={'HIDDEN'},
     )
 
     def draw(self, context):
@@ -7036,7 +10517,7 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
         row.operator("blendermcp.open_terms", text="View Terms and Conditions", icon='TEXT')
 
         layout.separator()
-        layout.label(text="3D Generation:", icon='SHADERFX')
+        layout.label(text="AI Generation:", icon='SHADERFX')
         gen_box = layout.box()
         gen_box.row().prop(self, "generation_source", expand=True)
         if self.generation_source == "PREMIUM":
@@ -7064,14 +10545,18 @@ class BLENDERMCP_AddonPreferences(bpy.types.AddonPreferences):
             col.prop(self, "meshy_api_key", text="Meshy API Key")
             col.operator("wm.url_open", text="meshy.ai keys", icon='URL').url = MESHY_KEY_URL
             col.separator()
-            col.prop(self, "worldlabs_api_key", text="World Labs API Key")
-            col.operator("wm.url_open", text="World Labs keys", icon='URL').url = WORLDLABS_KEY_URL
+            col.prop(self, "worldlabs_api_key", text="World Labs Atlas API Key")
+            col.operator("wm.url_open", text="World Labs Atlas keys", icon='URL').url = WORLDLABS_KEY_URL
+            col.separator()
+            col.prop(self, "fal_api_key", text="fal.ai API Key (images, video)")
+            col.operator("wm.url_open", text="fal.ai keys", icon='URL').url = FAL_KEY_URL
 
         layout.separator()
         layout.label(text="Persistent API Credentials:", icon='LOCKED')
         cred_box = layout.box()
         cred_box.prop(self, "sketchfab_api_key", text="Sketchfab API Key")
         cred_box.prop(self, "polypizza_api_key", text="Poly Pizza API Key")
+        cred_box.prop(self, "renderboy_token", text="RenderBoy Token")
 
 # Blender UI Panel
 class BLENDERMCP_PT_Panel(bpy.types.Panel):
@@ -7081,14 +10566,21 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
     bl_region_type = 'UI'
     bl_category = 'MCP for Blender'
 
-    def _integration_header(self, layout, scene, prop_name, title, icon):
+    def _integration_header(self, layout, prefs, prop_name, title, icon):
         """Draw an integration as a box with a checkbox header row.
         Returns the box if the integration is enabled (for settings), else None."""
         box = layout.box()
         row = box.row()
-        row.prop(scene, prop_name, text="")
+        # Without preferences (the add-on loaded under another name) there is
+        # no switch to show, only the integration's name.
+        if prefs is not None:
+            row.prop(prefs, prop_name, text="")
         row.label(text=title, icon=icon)
-        return box if getattr(scene, prop_name) else None
+        return box if getattr(prefs, prop_name, False) else None
+
+    def _draw_fal_key(self, box, col, prefs):
+        col.prop(prefs, "fal_api_key", text="API Key")
+        box.operator("wm.url_open", text="fal.ai keys", icon='URL').url = FAL_KEY_URL
 
     def draw(self, context):
         layout = self.layout
@@ -7101,12 +10593,13 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
         if scene.blendermcp_server_running:
             server = getattr(bpy.types, "blendermcp_server", None)
             running_host = getattr(server, "host", "localhost")
-            running_port = getattr(server, "port", scene.blendermcp_port)
+            running_port = getattr(server, "port", addon_setting("port", 9876))
             col.label(text=f"Connected on {running_host}:{running_port}", icon='CHECKMARK')
             col.operator("blendermcp.stop_server", text="Disconnect", icon='X')
         else:
             col.label(text="Not connected", icon='RADIOBUT_OFF')
-            col.prop(scene, "blendermcp_port")
+            if prefs is not None:
+                col.prop(prefs, "port")
             col.operator("blendermcp.start_server", text="Connect to MCP server", icon='PLAY')
 
         # Asset libraries
@@ -7114,29 +10607,23 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
         layout.label(text="Asset Libraries", icon='ASSET_MANAGER')
 
         sub = self._integration_header(
-            layout, scene, "blendermcp_use_polyhaven", "Poly Haven", 'WORLD')
+            layout, prefs, "use_polyhaven", "Poly Haven", 'WORLD')
         if sub:
             col = sub.column(align=True)
             col.label(text="Free CC0 HDRIs, textures and models")
             col.operator("wm.url_open", text="polyhaven.com", icon='URL').url = POLYHAVEN_SITE
 
         sub = self._integration_header(
-            layout, scene, "blendermcp_use_sketchfab", "Sketchfab", 'MESH_MONKEY')
+            layout, prefs, "use_sketchfab", "Sketchfab", 'MESH_MONKEY')
         if sub:
             col = sub.column(align=True)
-            if prefs:
-                col.prop(prefs, "sketchfab_api_key", text="API Key")
-            else:
-                col.prop(scene, "blendermcp_sketchfab_api_key", text="API Key")
+            col.prop(prefs, "sketchfab_api_key", text="API Key")
 
         sub = self._integration_header(
-            layout, scene, "blendermcp_use_polypizza", "Poly Pizza", 'MESH_ICOSPHERE')
+            layout, prefs, "use_polypizza", "Poly Pizza", 'MESH_ICOSPHERE')
         if sub:
             col = sub.column(align=True)
-            if prefs:
-                col.prop(prefs, "polypizza_api_key", text="API Key")
-            else:
-                col.prop(scene, "blendermcp_polypizza_api_key", text="API Key")
+            col.prop(prefs, "polypizza_api_key", text="API Key")
 
         # AI model generation
         layout.separator()
@@ -7148,77 +10635,59 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
             premium_draw_upsell(layout)
 
         sub = self._integration_header(
-            layout, scene, "blendermcp_use_hyper3d", "Hyper3D Rodin", 'MESH_UVSPHERE')
+            layout, prefs, "use_hyper3d", "Hyper3D Rodin", 'MESH_UVSPHERE')
         if sub and premium:
-            sub.label(text="Runs through Premium")
+            sub.label(text=premium_cost_label("rodin"))
         elif sub:
             col = sub.column(align=True)
-            col.prop(scene, "blendermcp_hyper3d_mode", text="Mode")
-            if prefs:
-                col.prop(prefs, "hyper3d_api_key", text="API Key")
-            else:
-                col.prop(scene, "blendermcp_hyper3d_api_key", text="API Key")
-            if scene.blendermcp_hyper3d_mode == 'MAIN_SITE':
+            col.prop(prefs, "hyper3d_mode", text="Mode")
+            col.prop(prefs, "hyper3d_api_key", text="API Key")
+            if prefs.hyper3d_mode == 'MAIN_SITE':
                 sub.operator("blendermcp.set_hyper3d_free_trial_api_key",
                              text="Set Free Trial API Key", icon='KEYINGSET')
 
         sub = self._integration_header(
-            layout, scene, "blendermcp_use_hunyuan3d", "Tencent Hunyuan 3D", 'MESH_CUBE')
+            layout, prefs, "use_hunyuan3d", "Tencent Hunyuan 3D", 'MESH_CUBE')
         if sub and premium:
-            sub.label(text="Runs through Premium")
+            sub.label(text=premium_cost_label("hunyuan"))
         elif sub:
             col = sub.column(align=True)
-            col.prop(scene, "blendermcp_hunyuan3d_mode", text="Mode")
-            if scene.blendermcp_hunyuan3d_mode == 'OFFICIAL_API':
-                if prefs:
-                    col.prop(prefs, "hunyuan3d_secret_id", text="SecretId")
-                    col.prop(prefs, "hunyuan3d_secret_key", text="SecretKey")
-                else:
-                    col.prop(scene, "blendermcp_hunyuan3d_secret_id", text="SecretId")
-                    col.prop(scene, "blendermcp_hunyuan3d_secret_key", text="SecretKey")
-                col.prop(scene, "blendermcp_hunyuan3d_intl_pro", text="International (Pro) account")
-            if scene.blendermcp_hunyuan3d_mode == 'LOCAL_API':
-                if prefs:
-                    col.prop(prefs, "hunyuan3d_api_url", text="API URL")
-                else:
-                    col.prop(scene, "blendermcp_hunyuan3d_api_url", text="API URL")
+            col.prop(prefs, "hunyuan3d_mode", text="Mode")
+            if prefs.hunyuan3d_mode == 'OFFICIAL_API':
+                col.prop(prefs, "hunyuan3d_secret_id", text="SecretId")
+                col.prop(prefs, "hunyuan3d_secret_key", text="SecretKey")
+                col.prop(prefs, "hunyuan3d_intl_pro", text="International (Pro) account")
+            if prefs.hunyuan3d_mode == 'LOCAL_API':
+                col.prop(prefs, "hunyuan3d_api_url", text="API URL")
                 col.separator()
-                col.prop(scene, "blendermcp_hunyuan3d_octree_resolution", text="Octree Resolution")
-                col.prop(scene, "blendermcp_hunyuan3d_num_inference_steps", text="Inference Steps")
-                col.prop(scene, "blendermcp_hunyuan3d_guidance_scale", text="Guidance Scale")
-                col.prop(scene, "blendermcp_hunyuan3d_texture", text="Generate Texture")
+                col.prop(prefs, "hunyuan3d_octree_resolution", text="Octree Resolution")
+                col.prop(prefs, "hunyuan3d_num_inference_steps", text="Inference Steps")
+                col.prop(prefs, "hunyuan3d_guidance_scale", text="Guidance Scale")
+                col.prop(prefs, "hunyuan3d_texture", text="Generate Texture")
 
-        sub = self._integration_header(layout, scene, "blendermcp_use_tripo", "Tripo", 'OUTLINER_OB_MESH')
+        sub = self._integration_header(layout, prefs, "use_tripo", "Tripo", 'OUTLINER_OB_MESH')
         if sub and premium:
-            sub.label(text="Runs through Premium")
+            sub.label(text=premium_cost_label("tripo"))
         elif sub:
             col = sub.column(align=True)
-            col.prop(scene, "blendermcp_tripo_model", text="Model")
+            col.prop(prefs, "tripo_model", text="Model")
             endpoints = tripo_endpoints(context)
             # The domain picker only matters for tripo3d.com (China) accounts, so
             # the sidebar shows it for a Chinese UI or once it is set; it is
             # always in the add-on preferences.
             show_domain = endpoints["domain"] == "com" or bpy.app.translations.locale.startswith("zh")
-            if prefs:
-                if show_domain:
-                    col.prop(prefs, "tripo_domain", text="Domain", translate=False)
-                col.prop(prefs, "tripo_api_key", text="API Key")
-            else:
-                if show_domain:
-                    col.prop(scene, "blendermcp_tripo_domain", text="Domain", translate=False)
-                col.prop(scene, "blendermcp_tripo_api_key", text="API Key")
+            if show_domain:
+                col.prop(prefs, "tripo_domain", text="Domain", translate=False)
+            col.prop(prefs, "tripo_api_key", text="API Key")
             sub.operator("wm.url_open", text="Get Tripo API Key", icon='KEYINGSET').url = endpoints["keys"]
 
-        sub = self._integration_header(layout, scene, "blendermcp_use_meshy", "Meshy", 'OUTLINER_OB_MESH')
+        sub = self._integration_header(layout, prefs, "use_meshy", "Meshy", 'OUTLINER_OB_MESH')
         if sub and premium:
-            sub.label(text="Runs through Premium")
+            sub.label(text=premium_cost_label("meshy"))
         elif sub:
             col = sub.column(align=True)
-            col.prop(scene, "blendermcp_meshy_model", text="Model")
-            if prefs:
-                col.prop(prefs, "meshy_api_key", text="API Key")
-            else:
-                col.prop(scene, "blendermcp_meshy_api_key", text="API Key")
+            col.prop(prefs, "meshy_model", text="Model")
+            col.prop(prefs, "meshy_api_key", text="API Key")
             sub.operator("wm.url_open", text="meshy.ai keys", icon='URL').url = MESHY_KEY_URL
 
         # Gaussian worlds
@@ -7229,21 +10698,50 @@ class BLENDERMCP_PT_Panel(bpy.types.Panel):
             box = layout.box()
             row = box.row()
             row.enabled = False
-            row.prop(scene, "blendermcp_use_worldlabs", text="")
-            row.label(text="World Labs", icon='WORLD')
+            if prefs is not None:
+                row.prop(prefs, "use_worldlabs", text="")
+            row.label(text="World Labs Atlas", icon='WORLD')
             box.label(text="Needs Blender 5.3 or newer", icon='INFO')
         else:
-            sub = self._integration_header(layout, scene, "blendermcp_use_worldlabs", "World Labs", 'WORLD')
+            sub = self._integration_header(layout, prefs, "use_worldlabs", "World Labs Atlas", 'WORLD')
             if sub and premium:
-                sub.label(text="Runs through Premium")
+                sub.label(text=premium_cost_label("atlas"))
             elif sub:
                 col = sub.column(align=True)
-                col.prop(scene, "blendermcp_worldlabs_model", text="Model")
-                if prefs:
-                    col.prop(prefs, "worldlabs_api_key", text="API Key")
-                else:
-                    col.prop(scene, "blendermcp_worldlabs_api_key", text="API Key")
-                sub.operator("wm.url_open", text="World Labs keys", icon='URL').url = WORLDLABS_KEY_URL
+                col.prop(prefs, "worldlabs_api_key", text="API Key")
+                sub.operator("wm.url_open", text="World Labs Atlas keys", icon='URL').url = WORLDLABS_KEY_URL
+
+        # Images and video, saved as files
+        layout.separator()
+        layout.label(text="3D Blockout to Video", icon='FILE_MOVIE')
+        use_image = getattr(prefs, "use_fal_image", False)
+        sub = self._integration_header(layout, prefs, "use_fal_image", "Images (Nano Banana)", 'IMAGE_DATA')
+        if sub and premium:
+            sub.label(text=premium_cost_label("nano-banana-pro", "image"))
+        elif sub:
+            col = sub.column(align=True)
+            col.prop(prefs, "fal_image_model", text="Model")
+            self._draw_fal_key(sub, col, prefs)
+        sub = self._integration_header(layout, prefs, "use_fal_video", "Video (H3)", 'FILE_MOVIE')
+        if sub:
+            col = sub.column(align=True)
+            # A label of its own, since "Resolution" doesn't fit beside the menu.
+            row = col.row(align=True)
+            row.label(text="Resolution")
+            row.prop(prefs, "fal_video_resolution", text="")
+            if premium:
+                credits = premium_video_credits().get(media_video_resolution())
+                col.label(text=f"Premium: {_credits(credits)} each" if credits else "Runs through Premium")
+            elif not use_image:
+                # One key serves both, so it's shown once.
+                self._draw_fal_key(sub, col, prefs)
+        if use_image or getattr(prefs, "use_fal_video", False):
+            layout.label(text="Saved next to the .blend, in generated/", icon='FILE_FOLDER')
+
+        # Cloud rendering
+        layout.separator()
+        layout.label(text="Cloud Rendering", icon='RENDER_STILL')
+        renderboy_draw_panel(layout, scene, prefs)
 
         # Community section
         layout.separator()
@@ -7271,20 +10769,21 @@ class BLENDERMCP_OT_SetFreeTrialHyper3DAPIKey(bpy.types.Operator):
 
     @classmethod
     def poll(cls, context):
-        return context.scene.blendermcp_hyper3d_mode == 'MAIN_SITE'
+        return addon_setting("hyper3d_mode", "MAIN_SITE") == 'MAIN_SITE'
 
     def execute(self, context):
+        global _hyper3d_session_trial
         prefs = get_blendermcp_addon_preferences(context)
-        if prefs:
-            if not prefs.hyper3d_api_key or prefs.hyper3d_api_key == RODIN_FREE_TRIAL_KEY:
-                prefs.hyper3d_api_key = RODIN_FREE_TRIAL_KEY
-            else:
+        if prefs and (not prefs.hyper3d_api_key or prefs.hyper3d_api_key == RODIN_FREE_TRIAL_KEY):
+            prefs.hyper3d_api_key = RODIN_FREE_TRIAL_KEY
+            save_addon_preferences()
+        else:
+            _hyper3d_session_trial = True
+            if prefs:
                 self.report(
                     {'INFO'},
                     "Using free trial for this session only; saved private key was kept."
                 )
-        context.scene.blendermcp_hyper3d_api_key = RODIN_FREE_TRIAL_KEY
-        context.scene.blendermcp_hyper3d_mode = 'MAIN_SITE'
         self.report({'INFO'}, "API Key set successfully!")
         return {'FINISHED'}
 
@@ -7299,9 +10798,11 @@ class BLENDERMCP_OT_StartServer(bpy.types.Operator):
         scene = context.scene
 
         server = getattr(bpy.types, "blendermcp_server", None)
-        if server is not None and server.running:
+        if server is not None and server.is_serving():
             scene.blendermcp_server_running = True
             return {'FINISHED'}
+        if server is not None and server.running:
+            server.stop()
         try:
             host = _blendermcp_bind_address(context)
         except ValueError as exc:
@@ -7312,11 +10813,11 @@ class BLENDERMCP_OT_StartServer(bpy.types.Operator):
 
         # Create a new server instance
         if server is None:
-            server = BlenderMCPServer(host=host, port=scene.blendermcp_port)
+            server = BlenderMCPServer(host=host, port=addon_setting("port", 9876))
             bpy.types.blendermcp_server = server
         else:
             server.host = host
-            server.port = scene.blendermcp_port
+            server.port = addon_setting("port", 9876)
 
         # Start the server
         server.start()
@@ -7378,7 +10879,7 @@ def addon_version_label(key):
 
 
 def _local_release_key():
-    return tuple(bl_info["version"]) + (0,) * (3 - len(bl_info["version"])) + (ADDON_PROTOCOL_VERSION,)
+    return ADDON_VERSION + (0,) * (3 - len(ADDON_VERSION)) + (ADDON_PROTOCOL_VERSION,)
 
 
 def check_for_addon_update():
@@ -7513,219 +11014,204 @@ class BLENDERMCP_OT_OpenTerms(bpy.types.Operator):
         
         return {'FINISHED'}
 
+#region Settings from older versions
+
+# Older versions kept the sidebar settings on each scene, so every .blend
+# carried its own copy (API keys included) and opening another file changed
+# them. They are preferences now. Each old scene property is named
+# "blendermcp_" + the preference it moves to.
+
+# Switches: one ticked in any scene turns the preference on.
+_LEGACY_SWITCHES = (
+    "use_polyhaven", "use_sketchfab", "use_polypizza", "use_hyper3d", "use_hunyuan3d",
+    "use_tripo", "use_meshy", "use_worldlabs", "use_fal_image", "use_fal_video",
+)
+# Settings: copied once per install, from the first scene that has each.
+_LEGACY_SETTINGS = (
+    "hyper3d_mode", "hunyuan3d_mode", "hunyuan3d_intl_pro", "hunyuan3d_guidance_scale",
+    "hunyuan3d_num_inference_steps", "hunyuan3d_octree_resolution", "hunyuan3d_texture",
+    "tripo_model", "meshy_model", "fal_image_model", "fal_video_resolution",
+    "port", "auto_start_server",
+)
+# Keys, and the two settings that were already preferences too, by the value
+# the preference has while unset: copied only into an unset preference.
+_LEGACY_KEYS = {
+    "hyper3d_api_key": "", "sketchfab_api_key": "", "polypizza_api_key": "",
+    "hunyuan3d_secret_id": "", "hunyuan3d_secret_key": "", "hunyuan3d_api_url": "",
+    "tripo_api_key": "", "tripo_domain": "ai", "meshy_api_key": "",
+    "worldlabs_api_key": "", "fal_api_key": "",
+}
+_LEGACY_ENUM_ITEMS = {
+    "hyper3d_mode": HYPER3D_MODE_ITEMS,
+    "hunyuan3d_mode": HUNYUAN3D_MODE_ITEMS,
+    "tripo_model": TRIPO_MODEL_ITEMS,
+    "meshy_model": MESHY_MODEL_ITEMS,
+    "fal_image_model": FAL_IMAGE_MODEL_ITEMS,
+    "fal_video_resolution": FAL_VIDEO_RESOLUTION_ITEMS,
+    "tripo_domain": TRIPO_DOMAINS,
+}
+
+
+def _legacy_scene_stores(scene):
+    """Where a scene keeps the value of an add-on property that is no longer
+    registered: Blender 5 among its system properties, older versions among
+    its custom properties."""
+    stores = []
+    system = getattr(scene, "bl_system_properties_get", None)
+    if system is not None:
+        try:
+            store = system()
+        except Exception:
+            store = None
+        if store is not None:
+            stores.append(store)
+    stores.append(scene)
+    return stores
+
+
+def _legacy_enum_identifier(items, value):
+    """An old enum value as an identifier, or None when it names no item.
+    Without the property registered Blender hands back the item's number."""
+    for index, item in enumerate(items):
+        # A fourth (or fifth, after an icon) field is the stored number.
+        number = item[-1] if len(item) > 3 else index
+        if value == item[0]:
+            return item[0]
+        if isinstance(value, int) and not isinstance(value, bool) and value == number:
+            return item[0]
+    return None
+
+
+def _legacy_value(name, value, current):
+    """An old scene value as the preference holds it, or None when it isn't
+    one the preference can take."""
+    if name in _LEGACY_ENUM_ITEMS:
+        return _legacy_enum_identifier(_LEGACY_ENUM_ITEMS[name], value)
+    # Blender keeps a bool as an int among ID properties.
+    if isinstance(current, bool):
+        return bool(value) if isinstance(value, int) else None
+    if isinstance(value, bool):
+        return None
+    if isinstance(current, int):
+        return value if isinstance(value, int) else None
+    if isinstance(current, float):
+        return float(value) if isinstance(value, (int, float)) else None
+    if isinstance(current, str):
+        return value if isinstance(value, str) else None
+    return None
+
+
+def migrate_scene_settings():
+    """Move settings older versions saved in each scene into the preferences.
+
+    Every old value is then removed from the scenes, so keys stop being saved
+    into .blend files and an old file can't turn a switch back on after the
+    user turned it off. Returns True when a preference changed.
+    """
+    prefs = get_blendermcp_addon_preferences()
+    if prefs is None:
+        return False
+    names = (*_LEGACY_SWITCHES, *_LEGACY_SETTINGS, *_LEGACY_KEYS)
+    found = {}
+    holders = []
+    for scene in bpy.data.scenes:
+        for store in _legacy_scene_stores(scene):
+            try:
+                values = {name: store["blendermcp_" + name] for name in names if "blendermcp_" + name in store}
+            except Exception as exc:
+                print(f"BlenderMCP: could not read old settings from scene '{scene.name}': {exc}")
+                continue
+            for name, value in values.items():
+                found.setdefault(name, []).append(value)
+            if values:
+                holders.append((store, list(values)))
+
+    changed = False
+    for name in _LEGACY_SWITCHES:
+        if not getattr(prefs, name) and any(_legacy_value(name, v, False) for v in found.get(name, ())):
+            setattr(prefs, name, True)
+            changed = True
+
+    if not prefs.settings_migrated:
+        copied = False
+        for name in _LEGACY_SETTINGS:
+            current = getattr(prefs, name)
+            for raw in found.get(name, ()):
+                value = _legacy_value(name, raw, current)
+                if value is None:
+                    continue
+                if value != current:
+                    setattr(prefs, name, value)
+                copied = True
+                break
+        # Only once something was copied: the first file loaded after an
+        # update is often the startup file, which has nothing to copy.
+        if copied:
+            prefs.settings_migrated = True
+            changed = True
+
+    for name, unset in _LEGACY_KEYS.items():
+        if getattr(prefs, name) != unset:
+            continue
+        for raw in found.get(name, ()):
+            value = _legacy_value(name, raw, unset)
+            if value is not None and value != unset:
+                setattr(prefs, name, value)
+                changed = True
+                break
+
+    for store, keys in holders:
+        for name in keys:
+            try:
+                del store["blendermcp_" + name]
+            except Exception as exc:
+                # A scene linked from another file can't be changed here.
+                print(f"BlenderMCP: could not remove the old blendermcp_{name} from a scene: {exc}")
+    return changed
+
+
+def _blendermcp_migrate_scene_settings():
+    """Run the migration without ever failing a file load or add-on start."""
+    try:
+        if migrate_scene_settings():
+            save_addon_preferences()
+    except Exception as exc:
+        print(f"BlenderMCP: could not move scene settings to preferences: {exc}")
+    return None
+
+
+@persistent
+def _blendermcp_migrate_load_post(_unused):
+    """Move the settings of a file saved by an older version."""
+    _blendermcp_migrate_scene_settings()
+
+
+def _blendermcp_register_settings_migration():
+    """Migrate on every file load, and once for the file already open.
+
+    register() can't read bpy.data at startup, so the first run waits for a
+    timer; at startup the load_post that follows covers it too.
+    """
+    if _blendermcp_migrate_load_post not in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.append(_blendermcp_migrate_load_post)
+    if not bpy.app.timers.is_registered(_blendermcp_migrate_scene_settings):
+        bpy.app.timers.register(_blendermcp_migrate_scene_settings, first_interval=0.0)
+
+
+def _blendermcp_unregister_settings_migration():
+    """Remove the migration's handler and a first run still waiting."""
+    if _blendermcp_migrate_load_post in bpy.app.handlers.load_post:
+        bpy.app.handlers.load_post.remove(_blendermcp_migrate_load_post)
+    if bpy.app.timers.is_registered(_blendermcp_migrate_scene_settings):
+        bpy.app.timers.unregister(_blendermcp_migrate_scene_settings)
+
+#endregion
+
 # Registration functions
 def register():
-    bpy.types.Scene.blendermcp_port = IntProperty(
-        name="Port",
-        description="Port for the MCP for Blender server",
-        default=9876,
-        min=1024,
-        max=65535
-    )
-
     bpy.types.Scene.blendermcp_server_running = bpy.props.BoolProperty(
         name="Server Running",
         default=False
-    )
-
-    bpy.types.Scene.blendermcp_auto_start_server = bpy.props.BoolProperty(
-        name="Auto-Start Server",
-        description="Automatically start the MCP server when Blender loads",
-        default=True
-    )
-
-    bpy.types.Scene.blendermcp_use_polyhaven = bpy.props.BoolProperty(
-        name="Use Poly Haven",
-        description="Enable Poly Haven asset integration",
-        default=False
-    )
-
-    bpy.types.Scene.blendermcp_use_hyper3d = bpy.props.BoolProperty(
-        name="Use Hyper3D Rodin",
-        description="Enable Hyper3D Rodin generatino integration",
-        default=False
-    )
-
-    bpy.types.Scene.blendermcp_hyper3d_mode = bpy.props.EnumProperty(
-        name="Rodin Mode",
-        description="Choose the platform used to call Rodin APIs",
-        items=[
-            ("MAIN_SITE", "hyper3d.ai", "hyper3d.ai"),
-            ("FAL_AI", "fal.ai", "fal.ai"),
-        ],
-        default="MAIN_SITE"
-    )
-
-    bpy.types.Scene.blendermcp_hyper3d_api_key = bpy.props.StringProperty(
-        name="Hyper3D API Key",
-        subtype="PASSWORD",
-        description="API Key provided by Hyper3D",
-        default=""
-    )
-
-    bpy.types.Scene.blendermcp_use_hunyuan3d = bpy.props.BoolProperty(
-        name="Use Hunyuan 3D",
-        description="Enable Hunyuan asset integration",
-        default=False
-    )
-
-    bpy.types.Scene.blendermcp_hunyuan3d_mode = bpy.props.EnumProperty(
-        name="Hunyuan3D Mode",
-        description="Choose a local or official APIs",
-        items=[
-            ("LOCAL_API", "local api", "local api"),
-            ("OFFICIAL_API", "official api", "official api"),
-        ],
-        default="LOCAL_API"
-    )
-
-    bpy.types.Scene.blendermcp_hunyuan3d_intl_pro = bpy.props.BoolProperty(
-        name="International (Pro)",
-        description="Use the Tencent Cloud International 'Hunyuan-to-3D (Professional)' service "
-                    "(hunyuan API, region ap-singapore, PBR enabled). Enable this when your SecretId/"
-                    "SecretKey come from tencentcloud.com; leave it off for mainland AI3D 3.0 accounts",
-        default=False
-    )
-
-    bpy.types.Scene.blendermcp_hunyuan3d_secret_id = bpy.props.StringProperty(
-        name="Hunyuan 3D SecretId",
-        description="SecretId provided by Hunyuan 3D",
-        default=""
-    )
-
-    bpy.types.Scene.blendermcp_hunyuan3d_secret_key = bpy.props.StringProperty(
-        name="Hunyuan 3D SecretKey",
-        subtype="PASSWORD",
-        description="SecretKey provided by Hunyuan 3D",
-        default=""
-    )
-
-    bpy.types.Scene.blendermcp_hunyuan3d_api_url = bpy.props.StringProperty(
-        name="API URL",
-        description="URL of the Hunyuan 3D API service",
-        default="http://localhost:8081"
-    )
-
-    bpy.types.Scene.blendermcp_hunyuan3d_octree_resolution = bpy.props.IntProperty(
-        name="Octree Resolution",
-        description="Octree resolution for the 3D generation",
-        default=256,
-        min=128,
-        max=512,
-    )
-
-    bpy.types.Scene.blendermcp_hunyuan3d_num_inference_steps = bpy.props.IntProperty(
-        name="Number of Inference Steps",
-        description="Number of inference steps for the 3D generation",
-        default=20,
-        min=20,
-        max=50,
-    )
-
-    bpy.types.Scene.blendermcp_hunyuan3d_guidance_scale = bpy.props.FloatProperty(
-        name="Guidance Scale",
-        description="Guidance scale for the 3D generation",
-        default=5.5,
-        min=1.0,
-        max=10.0,
-    )
-
-    bpy.types.Scene.blendermcp_hunyuan3d_texture = bpy.props.BoolProperty(
-        name="Generate Texture",
-        description="Whether to generate texture for the 3D model",
-        default=False,
-    )
-    
-    bpy.types.Scene.blendermcp_use_sketchfab = bpy.props.BoolProperty(
-        name="Use Sketchfab",
-        description="Enable Sketchfab asset integration",
-        default=False
-    )
-
-    bpy.types.Scene.blendermcp_sketchfab_api_key = bpy.props.StringProperty(
-        name="Sketchfab API Key",
-        subtype="PASSWORD",
-        description="API Key provided by Sketchfab",
-        default=""
-    )
-
-    bpy.types.Scene.blendermcp_use_tripo = bpy.props.BoolProperty(
-        name="Use Tripo",
-        description="Enable Tripo model generation",
-        default=False,
-    )
-
-    bpy.types.Scene.blendermcp_tripo_domain = bpy.props.EnumProperty(
-        name="Tripo Domain",
-        description="Tripo API region; use an API key from the selected domain",
-        items=TRIPO_DOMAINS,
-        default="ai",
-    )
-    bpy.types.Scene.blendermcp_tripo_model = bpy.props.EnumProperty(
-        name="Tripo Model",
-        description="Tripo model used for each generation",
-        items=[(ident, label, f"{label} model") for ident, label in TRIPO_MODELS.items()],
-        default=TRIPO_DEFAULT_MODEL,
-    )
-
-    bpy.types.Scene.blendermcp_tripo_api_key = bpy.props.StringProperty(
-        name="Tripo API Key",
-        subtype="PASSWORD",
-        description="API Key provided by Tripo",
-        default="",
-    )
-
-    bpy.types.Scene.blendermcp_use_meshy = bpy.props.BoolProperty(
-        name="Use Meshy",
-        description="Enable Meshy model generation",
-        default=False,
-    )
-
-    bpy.types.Scene.blendermcp_meshy_model = bpy.props.EnumProperty(
-        name="Meshy Model",
-        description="Meshy model used for each generation",
-        items=[(ident, label, f"{label} model") for ident, label in MESHY_MODELS.items()],
-        default=MESHY_DEFAULT_MODEL,
-    )
-
-    bpy.types.Scene.blendermcp_meshy_api_key = bpy.props.StringProperty(
-        name="Meshy API Key",
-        subtype="PASSWORD",
-        description="API Key provided by Meshy",
-        default="",
-    )
-
-    bpy.types.Scene.blendermcp_use_worldlabs = bpy.props.BoolProperty(
-        name="Use World Labs",
-        description="Enable World Labs world generation (needs Blender 5.3 or newer)",
-        default=False,
-    )
-
-    bpy.types.Scene.blendermcp_worldlabs_model = bpy.props.EnumProperty(
-        name="World Labs Model",
-        description="World Labs model used for each world",
-        items=[(ident, label, f"{label} model") for ident, label in WORLDLABS_MODELS.items()],
-        default=WORLDLABS_DEFAULT_MODEL,
-    )
-
-    bpy.types.Scene.blendermcp_worldlabs_api_key = bpy.props.StringProperty(
-        name="World Labs API Key",
-        subtype="PASSWORD",
-        description="API Key provided by World Labs",
-        default="",
-    )
-
-    bpy.types.Scene.blendermcp_use_polypizza = bpy.props.BoolProperty(
-        name="Use Poly Pizza",
-        description="Enable Poly Pizza asset integration",
-        default=False
-    )
-
-    bpy.types.Scene.blendermcp_polypizza_api_key = bpy.props.StringProperty(
-        name="Poly Pizza API Key",
-        subtype="PASSWORD",
-        description="API Key provided by Poly Pizza",
-        default=""
     )
 
     # Register preferences class
@@ -7740,6 +11226,11 @@ def register():
     bpy.utils.register_class(BLENDERMCP_OT_UpdateAddon)
     for cls in PREMIUM_CLASSES:
         bpy.utils.register_class(cls)
+    for cls in RENDERBOY_CLASSES:
+        bpy.utils.register_class(cls)
+    # The RenderBoy credit loads when the panel is first drawn.
+    _renderboy_stop.clear()
+    _renderboy_ui["refreshed_at"] = float("-inf")
 
     # Off the register path: no network until Blender has finished starting.
     bpy.app.timers.register(_addon_update_check_on_startup, first_interval=5.0)
@@ -7747,11 +11238,13 @@ def register():
     # Add-on registration can run before Blender has a stable UI/scene context.
     # Defer socket startup and retry after startup-file or .blend loads.
     _blendermcp_register_auto_start()
+    _blendermcp_register_settings_migration()
 
     print("BlenderMCP addon registered")
 
 def unregister():
     _blendermcp_unregister_auto_start()
+    _blendermcp_unregister_settings_migration()
 
     _unregister_edit_capture_handlers()
 
@@ -7770,41 +11263,14 @@ def unregister():
     for timer in (_addon_update_check_on_startup, _redraw_when_update_checked):
         if bpy.app.timers.is_registered(timer):
             bpy.app.timers.unregister(timer)
+    renderboy_shutdown()
+    for cls in RENDERBOY_CLASSES:
+        bpy.utils.unregister_class(cls)
     for cls in PREMIUM_CLASSES:
         bpy.utils.unregister_class(cls)
     bpy.utils.unregister_class(BLENDERMCP_AddonPreferences)
 
-    del bpy.types.Scene.blendermcp_port
     del bpy.types.Scene.blendermcp_server_running
-    del bpy.types.Scene.blendermcp_auto_start_server
-    del bpy.types.Scene.blendermcp_use_polyhaven
-    del bpy.types.Scene.blendermcp_use_hyper3d
-    del bpy.types.Scene.blendermcp_hyper3d_mode
-    del bpy.types.Scene.blendermcp_hyper3d_api_key
-    del bpy.types.Scene.blendermcp_use_sketchfab
-    del bpy.types.Scene.blendermcp_sketchfab_api_key
-    del bpy.types.Scene.blendermcp_use_tripo
-    del bpy.types.Scene.blendermcp_tripo_domain
-    del bpy.types.Scene.blendermcp_tripo_model
-    del bpy.types.Scene.blendermcp_tripo_api_key
-    del bpy.types.Scene.blendermcp_use_meshy
-    del bpy.types.Scene.blendermcp_meshy_model
-    del bpy.types.Scene.blendermcp_meshy_api_key
-    del bpy.types.Scene.blendermcp_use_worldlabs
-    del bpy.types.Scene.blendermcp_worldlabs_model
-    del bpy.types.Scene.blendermcp_worldlabs_api_key
-    del bpy.types.Scene.blendermcp_use_polypizza
-    del bpy.types.Scene.blendermcp_polypizza_api_key
-    del bpy.types.Scene.blendermcp_use_hunyuan3d
-    del bpy.types.Scene.blendermcp_hunyuan3d_mode
-    del bpy.types.Scene.blendermcp_hunyuan3d_intl_pro
-    del bpy.types.Scene.blendermcp_hunyuan3d_secret_id
-    del bpy.types.Scene.blendermcp_hunyuan3d_secret_key
-    del bpy.types.Scene.blendermcp_hunyuan3d_api_url
-    del bpy.types.Scene.blendermcp_hunyuan3d_octree_resolution
-    del bpy.types.Scene.blendermcp_hunyuan3d_num_inference_steps
-    del bpy.types.Scene.blendermcp_hunyuan3d_guidance_scale
-    del bpy.types.Scene.blendermcp_hunyuan3d_texture
 
     print("BlenderMCP addon unregistered")
 

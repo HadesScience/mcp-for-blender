@@ -1,5 +1,7 @@
 """One generate/poll/import flow across Tripo, Hunyuan3D, Hyper3D Rodin and Meshy,
-and for World Labs worlds (generate_gaussian_world).
+for World Labs worlds (generate_gaussian_world), for images and videos on fal
+(generate_image, generate_video), which are saved as files rather than imported,
+and for rigs of a scene object by Tripo or Meshy (rig_model).
 
 Each provider used to be three or four tools with different id shapes. Here a
 generation is a single call: submit, poll until done or out of time, import.
@@ -8,9 +10,11 @@ passes it back to resume, so no client timeout ever strands a paid generation.
 
 The addon still does the provider work (and the Premium routing), through the
 commands it has always had, so this needs no addon update. Meshy is the
-exception: it is new, and on the user's own key its text generation is two
-paid tasks, a preview (mesh) and then a refine (texture), which this module
-chains and resumes. Through Premium, the Premium server runs both as one job.
+exception: it is new, and on the user's own key an addon before protocol 19
+makes text in two paid tasks, a preview (mesh) and then a refine (texture),
+which this module chains and resumes. From protocol 19 the addon uses Meshy
+API v2, where text is one task like an image. Through Premium, the Premium
+server runs a Meshy model as one job.
 """
 
 import asyncio
@@ -33,25 +37,62 @@ logger = logging.getLogger("BlenderMCPServer")
 PROVIDERS = ("tripo", "hunyuan3d", "hyper3d", "meshy")
 # World generators: whole environments for generate_gaussian_world, never generate_3d.
 WORLD_PROVIDERS = ("worldlabs",)
+# Media: images (generate_image) and videos (generate_video), saved as files.
+MEDIA_PROVIDERS = ("image", "video")
+# Rigs (rig_model): a job's name is the object it rigs, and its kind the
+# service on the user's own key, or "prm" for one through Premium.
+RIG = "rig"
+RIG_PROVIDERS = ("tripo", "meshy")
+RIG_KINDS = ("tripo", "meshy", "prm")
+RIG_TYPES = {
+    "tripo": ("biped", "quadruped", "hexapod", "octopod", "avian", "serpentine", "aquatic", "others"),
+    "meshy": ("biped", "quadruped"),
+}
+# Addons from this protocol on can rig.
+RIG_PROTOCOL = 23
 
 # Auto-pick order. Premium generators come first because the user is paying
-PREMIUM_ORDER = ("tripo", "meshy", "hyper3d", "hunyuan3d")
-OWN_KEY_ORDER = ("hunyuan3d", "hyper3d", "tripo", "meshy")
+# for them; own keys are only tried when nothing is on in Premium.
+PREMIUM_ORDER = ("meshy", "tripo", "hyper3d", "hunyuan3d")
+OWN_KEY_ORDER = ("meshy", "tripo", "hyper3d", "hunyuan3d")
 
 
-# Meshy task kinds: text preview, text refine, image to model, and a Premium
-# job (either input, preview and refine done by the Premium server).
+# Meshy task kinds: "i2m" is one task that ends in the model (an image, or
+# from protocol 19 also text); "t2p" and "t2r" are the text preview and refine
+# of older addons, which Meshy stops taking on March 15, 2027; "prm" is a
+# Premium job (either input, run by the Premium server).
 MESHY_KINDS = ("t2p", "t2r", "i2m", "prm")
 # Addons from this protocol on can run Meshy through Premium.
 MESHY_PREMIUM_PROTOCOL = 14
 # Addons from this protocol on pass pose_mode to Meshy.
 MESHY_POSE_PROTOCOL = 15
-# World Labs job kinds: an operation on the user's own key, or a Premium job.
-WORLDLABS_KINDS = ("op", "prm")
-# Addons from this protocol on have World Labs.
-WORLDLABS_PROTOCOL = 16
-# Splat files a finished world offers, smallest first.
-WORLD_RESOLUTIONS = ("100k", "500k", "full_res")
+# World Labs job kinds: an Atlas world on the user's own key (the addon runs its
+# chain of tasks), or a Premium job.
+WORLDLABS_KINDS = ("atl", "prm")
+# Addons from this protocol on run World Labs Atlas; older ones had Marble,
+# which World Labs shut down.
+WORLDLABS_PROTOCOL = 21
+WORLD_QUALITIES = ("standard", "high")
+# Media job kinds: the model on the user's own fal key (Nano Banana Pro, Nano
+# Banana 2, H3 Max), or a Premium job.
+IMAGE_KINDS = ("nbp", "nb2", "prm")
+VIDEO_KINDS = ("h3", "prm")
+# Addons from this protocol on have image and video generation.
+MEDIA_PROTOCOL = 17
+# Images per generate_image call, the scene camera included. Nano Banana takes
+# more, but each one is uploaded on the call's clock.
+IMAGE_MAX_INPUTS = 6
+# H3 takes up to 8 reference images and up to 15 seconds of video.
+VIDEO_MAX_REFERENCES = 8
+VIDEO_MAX_SECONDS = 15
+VIDEO_RESOLUTIONS = ("480p", "768p", "1080p")
+# Nano Banana's ratios, the same for text and editing ("auto" keeps an input
+# image's shape).
+IMAGE_ASPECT_RATIOS = ("auto", "21:9", "16:9", "3:2", "4:3", "5:4", "1:1", "4:5", "3:4", "2:3", "9:16")
+IMAGE_PROMPT_MAX = 5000
+VIDEO_PROMPT_MAX = 2000
+# The words generate_image takes in `images` for a frame through the scene camera.
+CAMERA_IMAGE = "camera"
 # Meshy's pose_mode values; the model comes out in that pose, ready to rig.
 MESHY_POSES = ("a-pose", "t-pose")
 MESHY_PROMPT_MAX = 800
@@ -100,9 +141,10 @@ class Unsupported(GenerationError):
 class Job:
     provider: str
     kind: str   # tripo: "rid" | "task"; hyper3d: "fal" | "main"; hunyuan3d: "job"; meshy: one of MESHY_KINDS;
-                # worldlabs: one of WORLDLABS_KINDS
+                # worldlabs: one of WORLDLABS_KINDS; image / video: one of IMAGE_KINDS / VIDEO_KINDS;
+                # rig: one of RIG_KINDS
     ident: str  # request id, job id, task id, or "<task_uuid>|<subscription_key>"
-    name: str
+    name: str   # the object to make, or for a rig the object being rigged
 
     @property
     def handle(self) -> str:
@@ -111,9 +153,12 @@ class Job:
     @classmethod
     def parse(cls, handle: str, name: str) -> "Job":
         provider, kind, ident = (handle.split(":", 2) + ["", ""])[:3]
-        if (provider not in PROVIDERS + WORLD_PROVIDERS or not kind or not ident
+        if (provider not in PROVIDERS + WORLD_PROVIDERS + MEDIA_PROVIDERS + (RIG,) or not kind or not ident
                 or (provider == "meshy" and kind not in MESHY_KINDS)
-                or (provider == "worldlabs" and kind not in WORLDLABS_KINDS)):
+                or (provider == RIG and kind not in RIG_KINDS)
+                or (provider == "worldlabs" and kind not in WORLDLABS_KINDS)
+                or (provider == "image" and kind not in IMAGE_KINDS)
+                or (provider == "video" and kind not in VIDEO_KINDS)):
             raise GenerationError(f"Not a generation job handle: {handle!r}")
         return cls(provider, kind, ident, name)
 
@@ -122,10 +167,32 @@ class Job:
         return self.provider in WORLD_PROVIDERS
 
     @property
+    def is_media(self) -> bool:
+        return self.provider in MEDIA_PROVIDERS
+
+    @property
+    def is_rig(self) -> bool:
+        return self.provider == RIG
+
+    @property
+    def tool(self) -> str:
+        if self.is_rig:
+            return "rig_model"
+        if self.is_media:
+            return f"generate_{self.provider}"
+        return "generate_gaussian_world" if self.is_world else "generate_3d"
+
+    @property
     def resume_hint(self) -> str:
-        tool, thing = ("generate_gaussian_world", "world") if self.is_world else ("generate_3d", "model")
-        return (f'Call {tool}(job="{self.handle}", name="{self.name}") to keep waiting; it imports the '
-                f"{thing} when it's ready. Don't start a new generation.")
+        if self.is_rig:
+            return (f'Call rig_model(job="{self.handle}", object_name="{self.name}") to keep waiting; it imports '
+                    "the rig when it's ready. Don't start a new rig.")
+        if self.is_media:
+            done = f"it saves the {self.provider} when it's ready"
+        else:
+            done = f"it imports the {'world' if self.is_world else 'model'} when it's ready"
+        return (f'Call {self.tool}(job="{self.handle}", name="{self.name}") to keep waiting; {done}. '
+                "Don't start a new generation.")
 
 
 def request_key(provider: str, prompt: str | None, image: str | None,
@@ -302,14 +369,60 @@ def _rodin_images(image: str) -> list:
     return images
 
 
-def submit_world(send: Send, name: str, prompt: str | None, image: str | None) -> Job:
-    """Start a World Labs world. The addon reads image files and folders itself
-    and picks the model: the sidebar's on the user's key, Marble 1.1 through Premium."""
-    result = send("create_worldlabs_job", {"text_prompt": prompt, "image": image, "name": name})
+def submit_world(send: Send, name: str, prompt: str | None, image: str | None, quality: str) -> Job:
+    """Start a World Labs Atlas world. The addon reads image files and folders
+    itself; quality picks a draft ("standard") or refined ("high") world."""
+    result = send("create_worldlabs_job", {"text_prompt": prompt, "image": image, "name": name,
+                                           "quality": quality})
     _relay(result)
     if not isinstance(result, dict) or not result.get("job_id") or result.get("kind") not in WORLDLABS_KINDS:
         raise GenerationError(f"World Labs returned no job: {result}")
     return Job("worldlabs", result["kind"], result["job_id"], name)
+
+
+CAMERA_FRAME_INSTRUCTION = (
+    "Image 1 is a frame from a 3D scene, seen through its camera: rough stand-in shapes in flat viewport "
+    "shading. Re-render it as a finished image. Keep the camera angle, framing and composition, and keep "
+    "every object at its position, scale and rough silhouette, so the layout and depth read the same. "
+    "Each shape is a stand-in for a real object: give it that object's materials, surface detail and small "
+    "features, on the shape that is already there. The flat greys carry no colour information, so choose "
+    "natural colours for what each object is. Ground with nothing on it stays bare, and open sky stays open. "
+    "Add nothing, remove nothing, move nothing."
+)
+
+
+def image_prompt(prompt: str, camera: bool, references: int) -> str:
+    """What Nano Banana is asked. A frame through the scene camera is a layout
+    to finish, not a picture to riff on, so it gets the 3d-to-video
+    previsualization instruction, with the user's words as the art direction."""
+    if not camera:
+        return prompt
+    text = CAMERA_FRAME_INSTRUCTION
+    if references:
+        text += (" The other images are appearance references: use them for the look of the objects and "
+                 "place, never for the layout.")
+    return f"{text}\n\nArt direction: {prompt}"
+
+
+def submit_media(send: Send, media: str, name: str, params: dict) -> Job:
+    """Start an image or a video. The addon uploads local files itself and
+    picks the model: the sidebar's on the user's key, Premium's otherwise."""
+    result = send("create_media_job", {"media": media, "name": name, **params})
+    _relay(result)
+    kinds = IMAGE_KINDS if media == "image" else VIDEO_KINDS
+    if not isinstance(result, dict) or not result.get("job_id") or result.get("kind") not in kinds:
+        raise GenerationError(f"The {media} generator returned no job: {result}")
+    return Job(media, result["kind"], result["job_id"], name)
+
+
+def submit_rig(send: Send, object_name: str, provider: str, rig_type: str) -> tuple[Job, dict]:
+    """Start rigging a scene object. The addon rigs from the task that
+    generated it when it can, otherwise uploads it; the reply says which."""
+    result = send("create_rig_job", {"object_name": object_name, "provider": provider, "rig_type": rig_type})
+    _relay(result)
+    if not isinstance(result, dict) or not result.get("job_id") or result.get("kind") not in RIG_KINDS:
+        raise GenerationError(f"{provider.capitalize()} returned no rig job: {result}")
+    return Job(RIG, result["kind"], result["job_id"], object_name), result
 
 
 def process_bbox(bbox: list | None) -> list[int] | None:
@@ -392,6 +505,31 @@ def submit(send: Send, provider: str, name: str, prompt: str | None, image: str 
 def poll(send: Send, job: Job) -> tuple[str, Any]:
     """("running" | "done" | "failed", detail) for one status check, or
     ("refine", None) when a Meshy preview is ready for its refine."""
+    if job.is_rig:
+        result = send("poll_rig_job", {"job_id": job.ident, "kind": job.kind})
+        status = str(result.get("status", "")).upper() if isinstance(result, dict) else ""
+        # A failed rig also carries "error"; read the status first so it counts
+        # as the service's verdict, not as a lost connection.
+        if status == "FAILED":
+            return "failed", result.get("error") or status
+        _relay(result)
+        if status == "SUCCEEDED":
+            return "done", None
+        progress = result.get("progress") if isinstance(result, dict) else None
+        return "running", f"{status or 'IN_PROGRESS'} {progress}%" if progress is not None else status or "IN_PROGRESS"
+
+    if job.is_media:
+        result = send("poll_media_job", {"media": job.provider, "job_id": job.ident, "kind": job.kind})
+        status = str(result.get("status", "")).upper() if isinstance(result, dict) else ""
+        # A failed job also carries "error"; read the status first so it counts
+        # as the provider's verdict, not as a lost connection.
+        if status == "FAILED":
+            return "failed", result.get("error") or status
+        _relay(result)
+        if status == "COMPLETED":
+            return "done", None
+        return "running", status or "IN_QUEUE"
+
     if job.provider == "worldlabs":
         result = send("poll_worldlabs_job", {"job_id": job.ident, "kind": job.kind})
         status = str(result.get("status", "")).upper() if isinstance(result, dict) else ""
@@ -487,7 +625,12 @@ def poll(send: Send, job: Job) -> tuple[str, Any]:
 
 
 def import_result(send: Send, job: Job, detail: Any, options: dict | None = None) -> Any:
-    if job.provider == "worldlabs":
+    if job.is_rig:
+        result = send("import_rig_result", {"job_id": job.ident, "kind": job.kind, "object_name": job.name})
+    elif job.is_media:
+        result = send("save_media_result", {"media": job.provider, "job_id": job.ident, "kind": job.kind,
+                                            "name": job.name})
+    elif job.provider == "worldlabs":
         result = send("import_worldlabs_world", {"name": job.name, "job_id": job.ident, "kind": job.kind,
                                                  **(options or {})})
     elif job.provider == "meshy" and job.kind == "prm":
@@ -561,10 +704,12 @@ async def wait_and_import(send: Send, job: Job, wait_seconds: float,
         if state == "done":
             if pending:
                 pending.remove(job)
-            return True, imported if job.is_world else job.name
+            return True, imported if job.is_world or job.is_media or job.is_rig else job.name
         if state == "failed":
             if pending:
                 pending.remove(job)
+            if job.is_rig:
+                raise GenerationError(f"Rigging failed: {str(detail).rstrip('.')}. Nothing was imported.")
             raise GenerationError(f"Generation failed: {str(detail).rstrip('.')}. This attempt was not imported.")
         elapsed = clock() - start
         if elapsed + POLL_INTERVAL_S > wait_seconds:

@@ -8,7 +8,7 @@ import types
 import pytest
 
 from conftest import ROOT_ADDON
-from test_polypizza import FakeResponse, _load_addon, _scene
+from test_polypizza import FakeResponse, _load_addon, _prefs
 
 SOURCE = ROOT_ADDON.read_text(encoding="utf-8")
 
@@ -23,7 +23,7 @@ def _with_version(version, protocol):
 
 @pytest.fixture
 def addon(monkeypatch):
-    module = _load_addon(monkeypatch, _scene())
+    module = _load_addon(monkeypatch, _prefs())
     module._addon_update.update(status="idle", version=None, source=None, error=None)
     return module
 
@@ -77,6 +77,27 @@ def test_a_protocol_bump_alone_counts_as_newer(monkeypatch, addon):
         status_code=200, text=_with_version(tuple(addon.bl_info["version"]), addon.ADDON_PROTOCOL_VERSION + 1)))
     addon.check_for_addon_update()
     assert addon._addon_update["status"] == "available"
+
+
+def test_version_still_known_when_loaded_as_an_extension(monkeypatch, addon):
+    # Blender deletes bl_info from a module it loads as an extension (#443).
+    monkeypatch.delattr(addon, "bl_info")
+    assert addon._local_release_key() == addon.ADDON_VERSION + (0, addon.ADDON_PROTOCOL_VERSION)
+    info = addon.BlenderMCPServer().get_addon_info()
+    assert (info["name"], info["addon_version"]) == ("MCP for Blender", list(addon.ADDON_VERSION))
+
+    sent = {}
+
+    def request(method, url, headers=None, **_kwargs):
+        sent.update(headers)
+        raise ConnectionError("offline")
+    monkeypatch.setattr(addon.requests, "request", request, raising=False)
+    addon.premium_request("GET", "/v1/usage", auth=False)
+    assert sent["X-Addon-Version"] == ".".join(str(part) for part in addon.ADDON_VERSION)
+
+    _serve(monkeypatch, addon, types.SimpleNamespace(status_code=200, text=SOURCE))
+    addon.check_for_addon_update()
+    assert addon._addon_update["status"] == "current"
 
 
 @pytest.mark.parametrize("response", [
