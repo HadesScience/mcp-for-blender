@@ -1,12 +1,13 @@
 {
   "name": "mcp-for-blender",
   "displayName": "MCP for Blender",
-  "version": "2.1.1",
+  "version": "2.7.0",
   "description": "Community open-source Blender integration via MCP for Blender (not affiliated with the Blender Foundation).",
   "logo": "assets/logo.png",
   "author": {
     "name": "Siddharth Ahuja"
   },
   "homepage": "https://mcp-for-blender.com",
-  "repository": "https://github.com/HadesScience/mcp-for-blender"
+  "repository": "https://github.com/HadesScience/mcp-for-blender",
+  "license": "GPL-3.0-or-later"
 }
